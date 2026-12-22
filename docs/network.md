@@ -1,0 +1,275 @@
+# 网络与传输
+
+本文解释 DSH Remote 的网络拓扑、连接建立、LAN/P2P/TURN/Relay 选路与降级行为。线协议字段和状态机的规范性定义仍以 [Remote Protocol v1](protocol.md) 为准。
+
+## 结论
+
+Host 不监听公网端口，也不要求路由器端口转发。Host 与 Client 都主动连接 Remote Server；数据面优先尝试 WebRTC 直连，不能建立直连时自动使用 TURN 或 WebSocket Relay。
+
+默认路径优先级是：
+
+```text
+LAN -> P2P -> TURN -> Relay
+```
+
+无论选择哪条路径，Harness 业务消息都先经过 Noise 端到端加密。网络层只搬运密文，不改变身份验证和业务权限边界。详细安全说明见[端到端加密](end-to-end-encryption.md)。
+
+## 1. 网络拓扑
+
+```text
+                         HTTPS / WSS
+                +----------------------------+
+                |                            v
++---------+     |     +----------------------------------+
+| Client  |-----+---->| Remote Server                    |
+|         |           | account / presence / signaling  |
+|         |<--------->| opaque WebSocket Relay           |
++----+----+           +------------------+---------------+
+     |                                   ^
+     | WebRTC DataChannel                | HTTPS / WSS
+     | LAN / P2P / TURN                  |
+     +------------------------------+----+
+                                    |
+                               +----+----+
+                               |  Host   |
+                               | Plugin  |
+                               +---------+
+```
+
+Remote Server 负责账号授权、设备在线状态、连接协调、WebRTC signaling、短期 TURN credential 下发和 Relay 路由。本仓库另提供单账号最小 `apps/server`；完整多账号 Server、Remote Web 和 Admin 位于独立仓库。
+
+### 按 Host 发现网关
+
+Android、iOS 和 HarmonyOS 在本地没有有效线路缓存时向原 Server 查询 `GET /api/v1/routing/hosts/{id}`。普通和 Pro 线路均使用该 Server 下发的 API 与 WebSocket 地址。跨站只接受 HTTPS 和同主机、同端口的 WSS，路径固定为 `/ws/v1/connect`。普通线路可携带独立于域名的 `gatewayId`。只有旧版普通线路省略端点或旧 Server 不支持发现时才沿用配置地址。缓存按 Server、账号、Client 设备和目标 Host 隔离，成功建连后保存 5 分钟，命中不续期。收到 `1013 / rediscover gateway` 或网关建连失败后清除该记录，下次连接重新查询。自部署使用相同规则。
+
+控制 WebSocket 和本次连接的 TURN 请求使用选中的网关。登录、设备身份和令牌刷新始终使用配置的 Server。缓存到期不打断现有会话。旧客户端可通过已配置跨网关转发的原入口连接共享 Host。
+
+## 2. 三个网络平面
+
+DSH Remote 把网络通信分为三个职责不同的平面。
+
+### 2.1 REST 平面
+
+Client 与 Host 通过 HTTPS 完成：
+
+- 账号登录和设备注册；
+- access/refresh token 轮换；
+- Host 列表、设备详情与 presence 查询；
+- 受 membership 保护的 identity key 查询；
+- 按 `connectionId` 获取短期 ICE/TURN 配置。
+
+生产 Server 必须使用 HTTPS；只有 localhost 开发环境允许 HTTP。Token 放在认证 header 或请求体中，不能进入 URL、日志或 WebRTC signaling。
+
+自建 Server 如果运行在企业内网的非标准地址段，可以通过 Host 配置 `httpServerAllowlist`
+放行 HTTP。配置值支持 IPv4/IPv6 CIDR、单个 IP 和精确主机名，例如：
+
+```json
+{
+  "serverUrl": "http://11.23.4.5:8080",
+  "httpServerAllowlist": ["11.0.0.0/8"]
+}
+```
+
+也可以设置环境变量 `DSH_REMOTE_HTTP_SERVER_ALLOWLIST=11.0.0.0/8,2001:db8::/32`。
+该白名单只放宽 HTTP origin 检查，HTTPS 不受影响。文件中的显式配置优先于环境变量，
+未知或无效的网段会拒绝启动。
+
+### 2.2 Control 平面
+
+Host 和 Client 各自建立一条出站 WebSocket：
+
+```text
+wss://<server>/ws/v1/connect
+```
+
+Control channel 使用可读 JSON frame 承载：
+
+- `hello`、协议版本与 capability 协商；
+- `connect.request` / `connect.incoming` / `connect.accepted`；
+- WebRTC offer、answer 与 ICE candidate；
+- `transport.selected`；
+- opaque Noise handshake bytes；
+- Relay assignment metadata and legacy Relay ciphertext；
+- ping/pong 与连接级错误。
+
+Control frame 不得包含 Harness 业务明文。Server 需要读取路由信息，但只能把 Noise handshake 与 transport ciphertext 当作不透明字节转发。
+
+### 2.3 数据平面
+
+连接建立时，双方通过 capability 与偏好选择数据路径：
+
+- WebRTC 成功时，Noise ciphertext 直接作为 ordered DataChannel binary message 发送；
+- WebRTC 不可用或失败时，具备 `transport.relay.attach` 的双方使用 Server 分配的 Relay
+  data WebSocket，先发送 `relay.attach`，再通过该 socket 转发 Noise ciphertext；旧客户端
+  继续经 Control WebSocket 的 `relay` frame 转发。
+
+上层只依赖统一的 `RemoteTransport`，不会因为路径不同而改写 Harness RPC 或降低加密级别。
+
+## 3. 连接建立与选路
+
+一次连接按以下顺序建立：
+
+1. Host 与 Client 向 Server 建立经过 device credential 认证的出站 WSS。
+2. 双方在 `hello` / `hello.ack` 中协商协议版本、frame limits 与 `transport.*` capability。
+3. Client 请求目标 Host，Server 校验同账号 membership、设备状态和 Host presence。
+4. Server 创建 `connectionId`，通知 Host；若双方支持 `transport.relay.attach`，同时分配
+   `relayEndpoint`、短期 `relayTicket`、`relayNodeId` 和 `relayEpoch`。
+5. 如果双方和当前运行环境支持 WebRTC，Client 发起 offer/answer/ICE 协商；否则直接选择 Relay。
+6. Initiator 确认 DataChannel 可用后发送 `transport.selected`。Host 在同一 connection 上确认一致的路径。
+7. 双方通过 Control channel 交换 Noise IK handshake；完成后才开始业务通信。Relay data
+   socket 只承载 opaque `relay` frame 和心跳，不能承载明文或永久凭据。
+
+`transport.selected` 与 Noise handshake 的顺序是安全状态的一部分。Host 不会仅根据本地异步 RTC 回调猜测路径；乱序到达时会暂存握手，待数据面选择明确后继续。安全通道建立后，迟到或冲突的选路消息不能改写现有连接。
+
+## 4. 四种连接模式
+
+| 模式 | 承载 | 典型场景 | Server 是否转发业务密文 |
+| --- | --- | --- | --- |
+| `LAN` | WebRTC DataChannel | 两端位于可直达的本地网络 | 否 |
+| `P2P` | WebRTC DataChannel | 公网、NAT 穿透或 overlay 网络直连 | 否 |
+| `TURN` | WebRTC DataChannel 经 TURN relay | 无法直接打洞，但允许 TURN | TURN 转发 Noise ciphertext |
+| `Relay` | 独立 WSS data WebSocket 的 `relay` frame；旧客户端使用 Control channel | WebRTC 不可用、协商失败或网络受限 | Relay node 转发 Noise ciphertext |
+
+### LAN
+
+LAN 不是另一套业务协议，而是 WebRTC 最终选中的 candidate pair 被识别为物理本地路径。RFC 1918、链路本地、回环地址和 mDNS/prflx 组合会参与判断。Tailscale 等 overlay/CGNAT 地址即使表现为 host candidate，也按 P2P 记录，避免把虚拟广域网络误标为物理 LAN。
+
+对于选中的全局 IPv6 直连，Linux Host 可以用无下一跳网关的内核路由及对应网卡的 IPv6 邻居记录确认同链路，并通过加密连接向客户端报告。原生 WebRTC 隐藏已选候选对的对端地址时，支持探测的客户端会报告当前 IPv6 端点，供 Host 核对候选对端口、路由和邻居记录。验证通过后连接详情显示 LAN。经网关的全局 IPv6 仍显示 P2P。
+
+### P2P
+
+P2P 使用 ICE/STUN 尝试让 Client 与 Host 直接交换 DataChannel 流量。它通常延迟更低，也减少 Server 带宽，但能否成功取决于 NAT 类型、防火墙、IPv4/IPv6、企业网络策略和运行时 WebRTC 支持。
+
+使用 werift 时，已识别的 Tailscale 网卡可提供 `100.64.0.0/10` IPv4 候选。macOS 的 `utun` 网卡通过同一接口上的 Tailscale IPv6 前缀识别。选中这条路径时显示为 P2P。
+
+Host 使用 werift 时，会自动收集并发布通过网卡过滤的全局单播 IPv6 Host 候选，尝试公网 IPv6 直连。直连不可用时，仍可按配置回退到 TURN 或 Relay。
+
+### TURN
+
+当直接 candidate pair 无法连通时，WebRTC 可以使用 Server 下发的短期 TURN credential。TURN 只转发 WebRTC 数据包；其上仍有 DataChannel 的 DTLS 和 DSH Remote 的 Noise E2EE。TURN 服务无法读取 Harness 业务明文。
+
+### Relay
+
+Relay 通过分配的 WSS data endpoint 转发 Base64URL 编码的 Noise ciphertext。双方先使用绑定
+`nodeId`、`connectionId`、设备和 `epoch` 的短期 ticket 发送 `relay.attach`，收到 `relay.ready`
+后才发送业务帧。Relay node 不需要数据库或主服务密钥；它不要求 UDP 或端到端可达性，通常对
+企业代理和严格 NAT 更稳健。旧客户端没有 attach 能力时，Server 保留 Control WebSocket
+兼容路径。Relay node 和 Server 均禁止解密、解析、持久化或记录 Relay ciphertext。
+
+## 5. 自适应尝试与降级
+
+默认 Client 会按能力和运行环境尝试：
+
+1. LAN/P2P direct path；
+2. TURN path；
+3. WebSocket Relay。
+
+无法加载 WebRTC runtime、Server 禁用 WebRTC、ICE/TURN 配置获取失败、DataChannel 超时或协商失败时，连接建立流程会清理临时 RTC 状态并回落 Relay。用户选择 Relay-only，或 Host 配置 `forceRelay` 时，双方不尝试 WebRTC。
+
+这套自动降级主要覆盖**连接建立阶段**。已建立连接在 Wi-Fi/移动网络切换、休眠唤醒或 DataChannel 关闭后的无缝迁移仍在完善；当前安全行为是关闭受影响的 Remote connection，再新建 transport 与 Noise channel，而不是在结果未知时把同一个 mutation 静默重发到另一条路径。
+
+### Node WebRTC 运行时回退
+
+默认配置下，Host 在独立 Node 子进程中运行原生 WebRTC。子进程异常崩溃后，当前连接失败，同一插件实例的后续连接使用 werift，包括已缓存的连接工厂。正常关闭不会触发切换。若仅原生 DataChannel 发送抛错，Host 关闭受影响的连接，不重发数据，也不禁用原生后端。
+
+非 glibc Linux 默认使用 werift。可设置 `DSH_REMOTE_WEBRTC_BACKEND=werift` 强制使用它。显式选择 `native-inprocess` 时，进程内原生后端不具备子进程崩溃隔离能力。
+
+## 6. 防火墙、NAT 与代理
+
+### 最低网络要求
+
+如果设备能通过 HTTPS/WSS 访问 Remote Server，Relay 路径即可工作；Host 无需接受任何公网入站连接，也不需要在路由器上配置端口转发。
+
+### 获得更好的直连概率
+
+允许 WebRTC/ICE 使用 UDP，并允许访问 Server 返回的 STUN/TURN 地址，可以提高 LAN、P2P 或 TURN 成功率。具体端口由部署侧 ICE 配置决定，本仓库不写死公网 TURN 地址或端口。
+
+### 严格企业网络
+
+Node Host 的控制连接和 Relay 数据连接按目标协议读取 `HTTP_PROXY`（WS）或 `HTTPS_PROXY`（WSS），支持小写变量和 `NO_PROXY` 例外。
+
+只允许 HTTP 代理、TLS inspection 或限制 UDP 的网络可能使 WebRTC 失败。此时客户端应降级到 WSS Relay；代理、证书和系统休眠/唤醒行为仍需要按各平台做真实环境验证。
+
+## 7. 帧、顺序与大消息
+
+- WebRTC DataChannel 名称为 `dsh`，使用 `ordered: true`。
+- Relay frame 携带 `connectionId`、目标设备、递增诊断 counter 与 Noise ciphertext。
+- Noise transport 单消息上限为 65,535 bytes；超过 48 KiB 的业务消息先在 secure channel 层分片，完整消息上限为 4 MiB。
+- WebRTC 层还会对较大的 Noise ciphertext 做透明 chunking，以适配不同 DataChannel 实现的发送限制；重组发生在 Noise 之下，不改变加密语义。
+- 图片 Prompt、attachment response 与工作区二进制下载（见[下载协议](protocol.md#workspacedownloadbinaryv1)）还有各自的有界业务分块和并发限制。
+
+任何未知 connection、错误 target、非法顺序、重复分片或超限消息都必须 fail closed，不能因为网络重试而放宽身份或消息校验。
+
+## 8. 断线与恢复
+
+Host 的 Control WebSocket 使用配置上限窗口内的 full jitter 重连（默认 0–30 秒）；WebRTC/Relay 控制恢复循环为 0–15 秒。单条逻辑 connection 断开时，Host 只清理对应的 Noise/RTC、pending RPC 与 stream，不影响其他已连接 Client。
+
+业务连接断开后：
+
+1. 未完成 tunnel RPC 失败；
+2. 原生 mux/host 或 Typert Remote stream 关闭；
+3. Desktop Remote 保留所选 Host 的 authority，离线请求失败，不回落 Local；
+4. 再次连接时重新完成 membership/trust 校验、选路和 Noise 握手；
+5. 由官方 Harness UI 重开 stream 并重新读取 history baseline。
+
+Desktop Harness Remote 使用现有 `reconnect` 配置自动重建断开的连接：默认在最大延迟窗口内 full jitter，每次重新校验 membership、固定的 Host key、选路和 Noise 握手。恢复后通知官方 Connection 重开原生订阅，不刷新页面或重发 Prompt、审批、终端输入。退出 Remote、注销、切换 Host 或停止插件会取消等待和在途连接；身份/权限异常、加密校验失败及 `CONNECTION_REPLACED`（WebSocket 4003）停止自动恢复。`reconnect: false` 同时禁用此自动恢复。
+
+当前项目不维护另一套业务 event replay buffer，也不会自动重放结果未知的 Harness mutation。CodeX/ACP 的独立虚拟工作区仍需手动重新打开，不会在掉线后自动切换到 Harness。完整的网络切换 UI、心跳/RTT，以及真机上的恢复体验仍需验证。
+
+### 断开来源与 `CONNECTION_FAILED`
+
+`CONNECTION_FAILED` 有两个来源：
+
+- Server 下发的 `error` 控制帧，携带 `connectionId` 与 `retryable`；
+- Host 在本地 DataChannel、握手或 secure channel 失败时使用的兜底 code。
+
+两者都会关闭同一条逻辑 connection。排查时应先看日志来源，不要只凭 code 判断：
+
+- `server closed a remote connection` 表示 Server 主动关闭该 tunnel。`retryable: true` 使用
+  info 级别，因为它也覆盖普通 Client 断开；不可重试的关闭使用 warn。
+- `peer connection disconnected` 的 `closedBy` 为 `server` 或 `host`，并保留 `code` 与
+  `retryable`。
+
+Retryable 关闭后由 Client 重新执行完整选路与 Noise 握手。Host 不会把已认证的活动通道原地
+迁移到另一条路径，也不会重放关闭前的 mutation。
+
+## 9. 网络可观察性与隐私
+
+Client 可以把当前模式显示为 `LAN`、`P2P`、`TURN`、`Relay` 或 `Disconnected`，并统计连接期间发送/接收的密文字节。WebRTC 诊断可包含 ICE、candidate pair 与 fallback 原因，用于定位网络问题。
+
+这些诊断不得包含 token、私钥、Noise secret、Prompt、源码、工具输出或解密后的业务 payload。IP、candidate、连接时间和字节数本身仍属于敏感网络元数据，导出或上传日志前应脱敏。
+
+## 10. 当前实现状态
+
+已实现的基础能力：
+
+- Protocol v1 Control/Relay 与 capability 协商；
+- WebRTC offer/answer/ICE、STUN/TURN 短期 credential 接入；
+- LAN/P2P/TURN 路径识别、DataChannel chunking 与 Relay fallback；
+- Desktop Plugin 与 Android Client 的 Adaptive transport 接入；
+- 所有路径上的 Noise E2EE 与按 connection 隔离。
+
+当前路径、后端与平台的已知限制统一维护在 [TODO](TODO.md)。已有 P2P/TURN 互操作不保证所有 NAT、代理、休眠和移动网络条件均可用。
+
+### 独立 LAN 上传数据通道
+
+具备 `workspace.upload.lan.v1` 时，Android 可为至少 1 MiB 的二进制文件临时打开独立 Noise/TCP WebSocket。入口只绑定实际 LAN 网卡的 RFC1918 IPv4，票据经原认证通道协商，并绑定原连接、设备、会话和上传。小文件、P2P、TURN/Relay、IPv6 或旧客户端继续使用原上传通道。
+
+这不改变聊天或 Control 路径；原连接失效时入口与未提交文件销毁。文件 open 发出后不能换通道重放，详见[上传协议](protocol.md#workspace-upload)。
+
+### 可选控制租约恢复
+
+Server、Host、Client 都声明相应能力且双端确认授权租约后，健康 WebRTC 或独立 Relay 数据连接可在有限时间内跨越 Control 中断。租约不延长到端点/数据 socket 重启，不授权新连接，不重放业务，也不重置 Noise counter。最小自部署 Server 不声明此扩展；未协商或数据面失效时仍按完整重连处理。
+
+详见统一的[控制面恢复设计](design/control-recovery.md)。
+
+## 11. 实现与规范入口
+
+- 统一传输接口：`packages/webrtc/src/transport.ts`
+- Client 自适应选路：`packages/webrtc/src/adaptive-transport.ts`
+- 通用 WebRTC DataChannel、分片和选路诊断：[ds-harness-remote-p2p](../packages/p2p/README.md)。独立应用可用 `dsHarnessRemote.connect({ pairKey })` 自动匹配并验证双方持有同一密钥。默认信令地址为 `wss://share.r2049.cn/ws/v1/p2p`，显式指定 `host` 时仅使用该服务。双方的随机数、角色、会话标识及完整的 SDP offer 和 answer 一起参与 HMAC-SHA256 校验。底层 `RtcDataChannelTransport` 仍支持应用自行接入信令和认证。
+- DSH 适配层：`packages/webrtc/src/rtc.ts` 保留 `dsh` 通道名和原有 RTCH 分片格式，DSH 两端仍经 Noise 认证和加密。
+- Host signaling 与连接管理：`packages/plugin/src/server-connection.ts`
+- Client 连接编排：`packages/plugin/src/client-runtime.ts`
+- 规范性协议：[Remote Protocol v1 §10–14](protocol.md#10-control-channel)
+- 尚未完成的验证：[TODO](TODO.md)

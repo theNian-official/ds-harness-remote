@@ -1,0 +1,104 @@
+{
+  "expo": {
+    "name": "DSH Remote",
+    "slug": "dsh-remote",
+    "scheme": "dshremote",
+    "version": "0.6.11",
+    "orientation": "default",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "android": {
+      "package": "io.github.liguobao.dshremote",
+      "versionCode": 79,
+      "softwareKeyboardLayoutMode": "resize",
+      "permissions": [
+        "android.permission.REQUEST_INSTALL_PACKAGES",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE",
+        "android.permission.INTERNET"
+      ],
+      "blockedPermissions": [
+        "android.permission.SYSTEM_ALERT_WINDOW",
+        "android.permission.READ_MEDIA_AUDIO"
+      ],
+      "adaptiveIcon": {
+        "backgroundColor": "#111C32",
+        "foregroundImage": "./assets/android-icon-foreground-adaptive.png"
+      },
+      "predictiveBackGestureEnabled": false,
+      "intentFilters": [
+        {
+          "action": "SEND",
+          "category": ["DEFAULT"],
+          "data": [
+            { "mimeType": "text/*" },
+            { "mimeType": "image/*" },
+            { "mimeType": "audio/*" },
+            { "mimeType": "*/*" }
+          ]
+        },
+        {
+          "action": "SEND_MULTIPLE",
+          "category": ["DEFAULT"],
+          "data": [
+            { "mimeType": "text/*" },
+            { "mimeType": "image/*" },
+            { "mimeType": "audio/*" },
+            { "mimeType": "*/*" }
+          ]
+        }
+      ]
+    },
+    "plugins": [
+      "./plugins/with-remote-foreground-service",
+      "./plugins/with-markdown-link-font",
+      "expo-file-system",
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-brand.png",
+          "imageWidth": 200,
+          "resizeMode": "contain",
+          "backgroundColor": "#FFFFFF",
+          "dark": {
+            "image": "./assets/splash-brand-dark.png",
+            "backgroundColor": "#121212"
+          }
+        }
+      ],
+      [
+        "expo-secure-store",
+        {
+          "configureAndroidBackup": true
+        }
+      ],
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "minSdkVersion": 26,
+            "usesCleartextTraffic": true
+          }
+        }
+      ],
+      [
+        "expo-localization",
+        {
+          "supportedLocales": {
+            "android": [
+              "en-US",
+              "zh-CN",
+              "ja-JP",
+              "zh-TW",
+              "es-ES",
+              "de-DE",
+              "fr-FR",
+              "ru-RU",
+              "uk-UA"
+            ]
+          }
+        }
+      ]
+    ]
+  }
+}

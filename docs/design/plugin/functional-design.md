@@ -1,0 +1,132 @@
+# Remote Plugin 功能设计
+
+更新时间：2026-12-05；目标项目：`packages/plugin`。
+
+## 1. 数据面
+
+| 领域 | Remote 接口 | Host authority |
+| --- | --- | --- |
+| Harness Typert | `harness.remote.*` | 官方 Gateway endpoint 与事件关联 |
+| CodeX | `codex.app.*` | stdio App Server、Project / Thread 根目录 |
+| Cursor / AGY / Pi / OpenCode / Claude / Hermes / Kimi | `agent.acp.*` | backend adapter、Host 会话/catalog |
+| 开发预览 | `loopback.call` | Host 本地端口白名单 |
+
+业务都复用认证后的 Noise channel，但独立 capability、allowlist、RPC/event 和状态。
+不得将 ACP 方法塞入 Harness 或 CodeX API，也不得引入平行的 Harness session/agent/workspace/permission 协议。
+兼容版本和 carrier 选择见[兼容说明](../../compatibility.zh.md)；schema 与具体限额见[协议](../../protocol.md)。
+
+## 2. 生命周期与模块
+
+| 模块 | 职责 |
+| --- | --- |
+| `index.ts` / `config.ts` | Cordis 装配、配置解析、settings 兼容和热更新 |
+| `service.ts` / `server-connection.ts` | Host、Control/Relay、每连接业务桥 |
+| `identity-store.ts` / `server-credentials.ts` | 按 Server origin/角色隔离身份、信任和凭据 |
+| `harness-remote-bridge.ts` | 官方 Harness 固定 allowlist、原生流与有界 transfer |
+| `typert-gateway-switch.ts` | Local / Remote carrier 切换 |
+| `client-runtime.ts` / `client.ts` | 加密 capability、工作区类型、选择与内存 carrier |
+| `workspace-bridge.ts` / `codex-workspace-bridge.ts` | 有界只读文件和按会话隔离的 CodeX 工具 scope |
+| `terminal-policy.ts` | Host 开关、设备归属、连接输入权 |
+| `remote-terminal-controller.ts` / `remote-terminal-provider.ts` | CodeX / ACP 终端 owner、shell 探测、PTY、有界屏幕与订阅、retain/idle 和并发清理 |
+| `loopback-host.ts` / `loopback-preview.ts` | Host 白名单请求与 Client 本机独立预览 origin |
+| `codex/` | App Server、authority、allowlist、虚拟 carrier、审批 |
+| `acp/` | 后端注册表、gateway、独立工具、transfer、虚拟 carrier |
+| `control-runtime.ts` / `control-route.ts` / `control-stream.ts` | 本机设置、账号授权与 Host status SSE |
+
+顶层 Plugin 激活不等待可选 Agent 后端。Host 捕获未经过 Remote switch 的本地 dispatcher，避免请求递归。
+每条认证连接独立创建 bridge 和 pending/stream/transfer 状态，连接替换只清理其自己的旧状态。
+ACP 后台初始化；关闭中清理启动进程，迟到的结果不得重新注册。
+
+settings 通过 `typeof settings.register === 'function'` 分流旧注册表与新 Volatile entry 路径。
+终端开关、loopback 保存和 Agent 后端配置热生效；只重载发生变化的后端，其待审批句柄和流失效，其他后端保留。
+Host 产物内联全部运行时依赖（`ws`、`qrcode`、`schemastery`、`werift`），ESM banner 仅用局部 `createRequire` 禁改全局，裸 import 仅留 `@deepseek-ai/dsh-client-connection` 及可选 `@roamhq/wrtc`。
+
+## 3. Harness bridge、路由白名单、受限写入与异步压缩
+
+Harness 仅使用官方 Typert invoke、stream、`$events` / `$events/result`；Host 与随包 Client 已移除 rc.2 ApiProxy（共享旧类型仅作历史兼容留存，禁重开或另建协议）。
+激活备共享 fallback owner Peer，每条已认证连接独占释放独立 owner Peer；`RemoteSnapshotStream` 延后断线错至重连取消点；`RemoteTypertGateway` 为旧 `ui-theme` 补默认字体。
+Plugin 仅负责认证、方法过滤、RPC 关联、流生命周期和传输，不读取 Harness 内部 SessionStore 或重建业务模型。
+
+- Unary、respond、stream open/close 进入对应固定 allowlist；问答限 `userQuestions/answer|attachWait`（断线释放 claim）；`session/list` 超 2,048 行时 Host 只留最新根会话并提升 `projections.values.title`，Client 先过滤再截断。
+- 图片 Prompt 和大 History / attachment 走已协商的有界 transfer，保持原生业务 envelope。
+- 官方命令仅使用 Host 注册的目录与 handler；不允许反射任意 service。
+- 官方 settings 写入限实时注册的命名空间，`settings/update|replace|mutate` 禁远程改 `ds-harness-remote`/`dsh-remote`；启动仅自动禁用自有 `@dsh-remote/plugin`，严禁误禁他人 `dsh-remote`；credential 只写入有界引用，不返回秘密值。
+- `packages/plugin/src/plugin-route-bridge.ts`（与 `HarnessRemoteBridge` `dsBot/call` 共享白名单与脱敏边界）仅放行 `api/session/uploadFileBinary`、受限 `plugin/git-worktree/worktree` 与 `packages/plugin/tests/fixtures/ds-bot-v0.4.6-endpoints.json` 178 端点及旧版兼容（`btw`/`btw-cancel`/`room-continue`/`bot-new-part`/`bot-open-part`/`provider-models-save`）。保持固定 30s 预算与不重放 mutation（`localDsBotCall` 仅在终端不可用错误码时进入 30s 冷却回落 HTTP），拒绝 `dsh-update-install`、`phone-*` 与电脑控制专有端点；请求校验 `approval-answer.choice` 仅限 `'allow'|'reject'`、拒绝 `image.parent` 并剥离 `set-prefs` 桌面外观键，响应剥离 `folders.data` 与 `state` 敏感/桌面私有字段。
+- 禁止通用文件系统写入、native open/picker、动态 Cordis runtime/source、任意目标路径附件访问与远程桌面 RPC。仅以下七类受限写入例外：
+  1. `workspace.upload(.lan).v1` 写会话验证根（排他 tmp + `fsync` + 原子不覆盖；直连 1 GiB / 中继普通用户 20 MiB、有效会员 100 MiB，动态复检 `channel.mode`；LAN 限 `>=1 MiB`，发 `open` 后禁换通道重放，Host 仅在本机非回环 RFC1918 IPv4 临时监听，Client 锁死 RTC 选中 IPv4 禁 DNS/公网/loopback，凭 10s 一次性票据绑定 connection/device key/session/upload 并随父连接回收）。
+  2. 官方 `workspace/create` 递归建非根无 NUL 绝对目录；Harness 的 `directoryPicker/createDirectory` 仅在现有绝对父目录下排他创建一个子目录，不注册工作区。
+  3. AGY 私有 `tmp` 图缓（PNG/JPEG/WebP/GIF，≤4×8 MiB / 总 512 MiB / 24h 清理）。
+  4. OpenCode v1 `--help` 确认后经私有 `127.0.0.1` 认证 HTTP 调 `PATCH time.archived`（纯 stdio/v2 返 `OPENCODE_ARCHIVE_UNAVAILABLE`）。
+  5. Remote Tools `remote_download_file` 写本机独立 `Downloads/dsh-remote-*`（≤50 MiB），操作仅内存去重，`unknown` 禁重发。
+  6. `session.transfer.import.v1` 仅向目标 Harness 新建已验证会话并归入现有工作区，经其会话准备与持久化服务执行。
+  7. `plugin/git-worktree/worktree` 只接受已注册的主 Git 仓库根目录，并只返回源仓库 `.dsh/gitworktree` 下的工作树目录。
+- `remote.history.compact.v1` 按连接配置且不改源记录（`compact-bot-round.ts` 保 `replies` 并标 `truncated: true`，128 Ki 字符预算）。
+- `/compact` 走 `packages/plugin/src/remote-compaction-operations.ts`：`(deviceId, sessionId, requestId)` 幂等、同会话单活 `AGENT_BUSY`、全局 ≤32 `RATE_LIMITED`、30m 预算；取消/超时查 `session/events` 确认，`succeeded` 优先，`unconfirmed` 禁 Client 重提。
+
+Client 先调用 `harness.transport.describe`；Host 向 `session/list` 发 `{ args: { __remoteCapabilityProbe: true } }` 并**仅认 `gateway/arguments-invalid`**（零调用、5s 预算，禁换合法空请求扫库；余错或意外成功均 fail-closed）。缺少能力发现或仅提供 ApiProxy 的 Host 被拒绝；按 capability、版本 profile 和现有事件/history 归一化选择 carrier。不支持的组合在 mutation 或 UI target 切换前拒绝，不进行任意 wire format 翻译。
+退出 Remote 才回到本地；断线结束旧流但保留所选 Host 的 authority，离线请求失败，不回落 Local。Harness 自动恢复时重新认证并通知官方 Connection 重开订阅；CodeX/ACP 虚拟工作区仍需手动重开，不重放 mutation。
+
+## 4. 原生文件与终端
+
+Harness 复用官方 `workspaceFiles` / `officeKit`（兼容旧 `officeToPdf`）固定 allowlist。
+CodeX `codex:<threadId>` 由 Host 解析成独立 Thread cwd scope，不当作 Harness agent ID。
+共享工作区桥对路径、realpath、符号链接、读取大小与终端操作执行有界校验。
+
+CodeX 工具使用原生 `workspaceFiles/*` / `terminal/*` 语义；不是放开 App Server 的 `command/*` 或 `process/*`。
+ACP 工具使用独立 `dsh/toolCall` 与有 tool 参数的 stream，限编译期固定 endpoints；scope 必须与 backend/session 匹配。
+客户端不能提交任意 cwd 来扩展工具 authority。
+
+终端默认开启，Host 本地可立即关闭（`terminal.enabled`）。仅运行验证候选 shell，维护 1,000 行 / ≤256 KiB xterm 快照与 1 MiB 队列（≤8/会话、≤256/域），固定设备归属与当前 follower 输入权，2h 明确 idle 回收，重配等待清理完再重开；follow/retain、输出序号和关闭遵循原生语义。
+断线保留可恢复的终端状态但不重放输入；领域关闭结束其进程。Host subprocess 服务可用时使用 PTY，否则回退 pipe。
+共享桥由 Host xterm headless 保存有界屏幕并序列化重连快照，再跟随有序输出，不回放整段原始日志。
+
+移动端工作区原文件和转换 PDF 按当前网络限额分块传输，PDF 本地渲染上限 32 MiB、Office 源文件上限 50 MiB；本地打包 PDF.js/xterm 渲染器，生成源文件不提交。
+PDF 预览不执行脚本或打开外链，普通预览不创建明文文件缓存。Android 另有显式“保存到手机”操作，使用有界临时缓存并在完成或取消后清理，详见 [Android 说明](../../../apps/android/README.md)。真机与跨设备效果另行验收。
+
+## 5. Loopback 预览
+
+`loopback.http-ws.v1` / `loopback.call` 只访问 `127.0.0.1` 的 Host 白名单端口；默认未授权。
+Host 只出站连接，禁止 CONNECT、任意主机和通用 TCP 转发。
+Desktop Client 随机本机监听端口承载独立 preview origin；Header 提供「预览服务」。
+本机预览 URL 不能当作 Remote Web 或 Android 的可用地址，复杂 HMR、Cookie/CSP 与网络条件仍需回归。
+
+## 6. CodeX 与 ACP
+
+CodeX 默认开启，通过 stdio App Server 访问固定方法。
+Workspace authority 优先 `project/list`，缺少有效根目录才回退到 `thread/list` 已返回的绝对 cwd。
+`project/create` 仅注册 Host 真实目录，realpath + 目录验证后由 App Server 返回 Project 扩展 authority。
+新 Thread 子目录需词法路径与 realpath 双重校验；已有 Thread 操作也重新校验归属。
+详见[CodeX 投影](../../codex-remote.md)。
+
+ACP 当前实现 Cursor、Antigravity、Pi、OpenCode、Claude、Hermes 和 Kimi adapter，不按命令名称选择后端，不对明确选中的不可用后端降级。
+启用 capability 与实际 `workspaceTypes.available` 分离；Cursor/AGY 工作区 ID 分别生成，AGY 使用 `antigravity:cwd:`。
+浏览器内存 carrier 只从 Host ACP 读取工作区、历史和图片，不依赖 Node、AGY 数据库或本机 transcript。
+Host 的 AGY catalog/transcript 则执行项目归属、realpath、符号链接与迟到结果隔离。
+
+AGY 图片仅 PNG/JPEG/WebP/GIF，每张 8 MiB、每次 4 张；专用 tmp 私有缓存总量 512 MiB、保留 24 小时，后续上传触发清理。
+AGY 1.3.0 stream-json 接收 text，图片通过固定 add-dir 和 view_file 使用；历史只读当前会话引用且仍有效的缓存图片。
+Cursor 保持文字 Prompt。AGY 模型目录来自安装 CLI，模型/effort 切换待 Host 确认，不推测默认或历史模型。
+具体 capability 与选择时序见协议。
+
+## 7. 身份、恢复、审批、本机控制与自升级
+
+Server membership、Host 本地信任、pinned identity、Noise transcript 与计数器校验全部通过后才开放业务桥。
+凭据迁移与 V2 硬链接队列刷新锁细节见 [plugin-integration.md](../../plugin-integration.md)；握手拒绝最多刷新恢复一次。
+`4003` 作为 `CONNECTION_REPLACED` 停止自动抢占；并行 Host 分别使用独立 `DSH_HOME`。
+外部原生 WebRTC 探测必带 `ELECTRON_RUN_AS_NODE=1`，加载前拒绝 Electron。
+
+Harness 保持官方审批关联；CodeX / ACP 保持独立、按连接隔离的审批句柄。Remote 决策只允许单次允许或拒绝（禁 `allow_session` / `allow-always`）。
+断线、后端关闭、撤销或替换使相关 stream、transfer、待审批状态失效，不自动重放 Prompt 或终端输入。
+Android 对支持的后端重开 stream 并读取 history baseline；通用 pending call 恢复和长期稳定性仍按 TODO 跟踪。
+
+Host 控制路由限 loopback `/ds-harness-remote`（Web SSE 用相对路径保代理前缀），首帧完整快照、变化推送和空闲保活更新；旧 Host 不支持 SSE 时保留 unary status 降级。
+`client.authorization.status` 纯只读不刷新不联网；loopback 错误须保留 `details.remoteCode` 与 `code`。
+本机版本检查启用且有 `connection` 时每 24h 并发竞速 `npmjs.org` 与 `npmmirror`；`plugin.update` 仅在 `listBundles` 标 `update: 'registry'`（仅缺 `update` 时兼容 `updatable: true`，禁按 npm source 推断，`'git'` 手动）时，以确认的 `latest` 调 `pluginManager.updateBundle`；断响应靠轮询 `status`（≤60s / 存活 Host 连续 3 次旧版即停）结算。加密远程通道严禁停用、卸载或更新 Remote 自身及所属 bundle。
+连接建立进度与二维码登录属于独立交互流程，不等于常态 status 轮询。
+
+## 8. 验证要求
+
+测试预算用于 schema/版本、身份加密、授权、RPC、allowlist、权限隔离、事件顺序、恢复和 transport 状态机。
+共享契约不在各 Client 重复测试；跨端 conformance 必须在真实目标 runtime 运行。
+展示、布局、文案和静态说明以类型检查及必要人工烟测验证。
+既有主链路结果与最新工具、AGY 模型选择、Windows、APK / 真机、复杂预览验收分开记录，见[TODO](../../TODO.md)。

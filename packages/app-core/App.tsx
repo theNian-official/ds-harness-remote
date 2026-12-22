@@ -1,0 +1,207 @@
+import { useEffect, useState } from 'react'
+import { Platform, StyleSheet, Text, View } from 'react-native'
+import * as SplashScreen from 'expo-splash-screen'
+import { StatusBar } from 'expo-status-bar'
+import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
+import { RootOverlays } from './src/app/root-overlays'
+import { RouteLayer } from './src/app/route-layer'
+import { renderRouteScreen } from './src/app/route-screen-renderer'
+import { useAppLifecycle, useSystemLocaleSync } from './src/app/use-app-lifecycle'
+import { useDeepLinksAndShare } from './src/app/use-deep-links-and-share'
+import { useHardwareBack } from './src/app/use-hardware-back'
+import { useNavigationStack } from './src/app/use-navigation-stack'
+import { resolveDeviceForRoute as findDeviceForRoute, useSessionRouting } from './src/app/use-session-routing'
+import { isRouteActiveScreen, isSheetConnectionRoute, resolveErrorBannerOwner, shouldSuppressAutoSessionSelect, type AppRoute } from './src/lib/navigation'
+import { strings as zhCN } from './src/locales/i18n'
+import { browseScope, useBrowseMemory } from './src/services/browse-memory'
+import { useAttentionStore } from './src/state/attention-store'
+import { useAppStore } from './src/state/store'
+import { AlertHost } from './src/ui/alert'
+import { Button } from './src/ui/components'
+import { MermaidRendererHost } from './src/ui/mermaid/mermaid-renderer'
+import { useResponsiveLayout } from './src/ui/responsive'
+import { spacing, type } from './src/ui/theme'
+import { ThemeProvider, useTheme, type ThemeColors } from './src/ui/theme-context'
+import { useThemedStyles } from './src/ui/use-themed-styles'
+
+// Keep the native first frame visible until boot completes. The native splash
+// is the only startup view; the app then enters the login or chat route.
+void SplashScreen.preventAutoHideAsync().catch(() => undefined)
+
+export default function App() {
+  useSystemLocaleSync()
+  return (
+    <ThemeProvider>
+      <SafeAreaProvider>
+        <AppShell />
+        <MermaidRendererHost />
+        <AlertHost />
+      </SafeAreaProvider>
+    </ThemeProvider>
+  )
+}
+
+function AppShell() {
+  const styles = useThemedStyles(createStyles)
+  return (
+    <>
+      <ThemedStatusBar />
+      <SafeAreaView style={styles.safeArea} edges={['left', 'right']}>
+        <AppNavigator />
+      </SafeAreaView>
+    </>
+  )
+}
+
+function ThemedStatusBar() {
+  const { scheme } = useTheme()
+  const statusBarVisible = useAppStore(state => state.statusBarVisible)
+  return <StatusBar hidden={!statusBarVisible} style={scheme === 'dark' ? 'light' : 'dark'} />
+}
+
+function AppNavigator() {
+  const styles = useThemedStyles(createStyles)
+  const { splitNav } = useResponsiveLayout()
+  const config = useAppStore(state => state.config)
+  const devices = useAppStore(state => state.devices)
+  const selectedDevice = useAppStore(state => state.selectedDevice)
+  const connectionPhase = useAppStore(state => state.connection.phase)
+  const connectionError = useAppStore(state => state.connection.error)
+  const error = useAppStore(state => state.error)
+  const bootstrap = useAppStore(state => state.bootstrap)
+  const reauthRequired = useAppStore(state => state.reauthRequired)
+  const clearError = useAppStore(state => state.clearError)
+  const attentionInboxOpen = useAttentionStore(state => state.inboxOpen)
+  const setAttentionInboxOpen = useAttentionStore(state => state.setInboxOpen)
+  const hostScope = browseScope({ config, selectedDevice })
+  const botMode = useBrowseMemory(state => state.hostModes[hostScope] === 'bot')
+  const autoConnectHost = useBrowseMemory(state => state.autoConnectHost)
+
+  const [signingOut, setSigningOut] = useState(false)
+  const [homeMenuOpen, setHomeMenuOpen] = useState(false)
+  const [hostSwitcherOpen, setHostSwitcherOpen] = useState(false)
+  const [serverEditorOpen, setServerEditorOpen] = useState(false)
+
+  const nav = useNavigationStack()
+  const { pop } = nav
+  const lifecycle = useAppLifecycle({
+    routeName: nav.route.name, reset: nav.reset, hostSwitcherOpen, setHostSwitcherOpen, homeMenuOpen, setHomeMenuOpen,
+  })
+  const routing = useSessionRouting({
+    push: nav.push, reset: nav.reset, goHomeChat: nav.goHomeChat, routeRef: nav.routeRef, setHostSwitcherOpen,
+  })
+  const deepLinks = useDeepLinksAndShare({
+    bootPhase: lifecycle.bootPhase, bootstrapComplete: lifecycle.bootstrapComplete, browseReady: lifecycle.browseReady,
+    didChooseInitialRoute: lifecycle.didChooseInitialRoute, reauthRequired, routeName: nav.route.name, routeRef: nav.routeRef,
+    devices, push: nav.push, reset: nav.reset, openKnownSession: routing.openKnownSession,
+    openAttentionTarget: routing.openAttentionTarget, selectOfflineTrustedDevice: routing.selectOfflineTrustedDevice,
+    setHostSwitcherOpen, setHomeMenuOpen,
+  })
+
+  const homeMenuVisible = homeMenuOpen && nav.route.name === 'server'
+  useHardwareBack({
+    signingOut, attentionInboxOpen, hostSwitcherOpen, homeMenuOpen: homeMenuVisible, route: nav.route,
+    routesLength: nav.routes.length, cancelInboundShareDevicePick: deepLinks.cancelInboundShareDevicePick,
+    setHostSwitcherOpen, setHomeMenuOpen, pop,
+  })
+
+  const resolveDeviceForRoute = (target: AppRoute) => findDeviceForRoute(target, devices, selectedDevice)
+  const deviceForRoute = resolveDeviceForRoute(nav.route)
+  const startupConnection = isSheetConnectionRoute(nav.route)
+
+  useEffect(() => {
+    if (lifecycle.bootPhase === 'ready' && startupConnection && deviceForRoute === undefined) pop()
+  }, [lifecycle.bootPhase, startupConnection, deviceForRoute, pop])
+
+  if (lifecycle.bootPhase === 'error') return <BootError onRetry={() => void bootstrap()} message={error} />
+  if (lifecycle.bootPhase === 'loading' || !lifecycle.browseReady || !lifecycle.initialRouteChosen) return null
+
+  const hostSwitcherVisible = hostSwitcherOpen || (startupConnection && deviceForRoute !== undefined)
+  const hostSwitcherConnecting = startupConnection && deviceForRoute !== undefined
+  const overlayVisible = attentionInboxOpen || hostSwitcherVisible || homeMenuVisible
+  const deviceErrorMatchesConnection = nav.route.name === 'device' && deviceForRoute !== undefined
+    && selectedDevice?.deviceId === deviceForRoute.deviceId && connectionError !== undefined && error === connectionError
+  const errorBannerOwner = resolveErrorBannerOwner({
+    routeName: nav.route.name, overlayVisible, hostSwitcherVisible, hostSwitcherConnecting,
+    splitNav, sessionsOpen: false, deviceErrorMatchesConnection,
+  })
+  const suppressAutoSelect = shouldSuppressAutoSessionSelect({
+    botMode, routeName: nav.route.name, connectionPhase,
+    resolvingKnownSession: routing.resolvingKnownSession || deepLinks.pendingDeepLink !== undefined,
+    inboundSharePickSession: deepLinks.inboundSharePickPhase === 'pick-session' || deepLinks.inboundSharePickPhase === 'pick-device',
+  })
+  const visibleLayers = [
+    ...nav.stack.map((entry, index) => ({ ...entry, index, exiting: false })),
+    ...(nav.exitingLayer !== undefined ? [{ ...nav.exitingLayer, exiting: true }] : []),
+  ]
+
+  return (
+    <View style={styles.flex}>
+      {visibleLayers.map(layer => {
+        if (isSheetConnectionRoute(layer.route)) return null
+        const active = !layer.exiting && isRouteActiveScreen(nav.routes, layer.index, overlayVisible)
+        const canEdgeBack = Platform.OS === 'ios' && layer.index > 0 && active && !signingOut
+          && layer.route.name !== 'chat' && layer.route.name !== 'connecting'
+        return (
+          <RouteLayer
+            key={layer.id}
+            zIndex={layer.exiting ? Math.max(layer.index + 1, nav.stack.length + 1) : layer.index + 1}
+            animateEnter={layer.index > 0 && !(splitNav && layer.route.name === 'settings')}
+            active={active} exiting={layer.exiting} canEdgeBack={canEdgeBack}
+            onEdgeBack={canEdgeBack ? () => nav.popEntryImmediate(layer.id) : undefined}
+            onExitComplete={layer.exiting ? () => nav.clearExitingLayer(layer.id) : undefined}
+          >
+            {renderRouteScreen({
+              entry: layer.route, index: layer.index, active, exiting: layer.exiting, nav, routing, deepLinks,
+              serverEditorOpen, setServerEditorOpen, autoConnectHost, botMode, hostScope, selectedDevice,
+              suppressAutoSelect, resolveDeviceForRoute, renderMissingRoute: onBack => <MissingRoute onBack={onBack} />,
+              openHomeMenu: () => setHomeMenuOpen(true), setHostSwitcherOpen, setAttentionInboxOpen, setSigningOut,
+            })}
+          </RouteLayer>
+        )
+      })}
+      <RootOverlays
+        nav={nav} routing={routing} deepLinks={deepLinks} error={error} errorBannerOwner={errorBannerOwner}
+        clearError={clearError} hostSwitcherVisible={hostSwitcherVisible} startupConnection={startupConnection}
+        deviceForRoute={deviceForRoute} attentionInboxOpen={attentionInboxOpen} homeMenuVisible={homeMenuVisible}
+        setHostSwitcherOpen={setHostSwitcherOpen} setAttentionInboxOpen={setAttentionInboxOpen}
+        setHomeMenuOpen={setHomeMenuOpen} setServerEditorOpen={setServerEditorOpen}
+      />
+    </View>
+  )
+}
+
+function BootError({ message, onRetry }: { message?: string; onRetry: () => void }) {
+  const insets = useSafeAreaInsets()
+  const styles = useThemedStyles(createStyles)
+  return (
+    <View style={[styles.center, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
+      <Text style={styles.loadingTitle}>{zhCN.app.bootFailed}</Text>
+      <Text style={styles.loadingBody}>{message ?? zhCN.app.secureStorageUnavailable}</Text>
+      <View style={styles.retry}><Button label={zhCN.common.retry} onPress={onRetry} /></View>
+    </View>
+  )
+}
+
+function MissingRoute({ onBack }: { onBack: () => void }) {
+  const insets = useSafeAreaInsets()
+  const styles = useThemedStyles(createStyles)
+  return (
+    <View style={[styles.center, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
+      <Text style={styles.loadingTitle}>{zhCN.app.deviceUnavailable}</Text>
+      <Text style={styles.loadingBody}>{zhCN.app.deviceNoLongerTrusted}</Text>
+      <View style={styles.retry}><Button label={zhCN.app.backToDevices} onPress={onBack} /></View>
+    </View>
+  )
+}
+
+function createStyles(colors: ThemeColors) {
+  return StyleSheet.create({
+    safeArea: { flex: 1, backgroundColor: colors.background },
+    flex: { flex: 1 },
+    center: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: spacing.xl, backgroundColor: colors.background },
+    loadingTitle: { ...type.title, color: colors.ink, textAlign: 'center' },
+    loadingBody: { ...type.body, color: colors.muted, textAlign: 'center', marginTop: spacing.xs },
+    retry: { alignSelf: 'stretch', marginTop: spacing.xl },
+  })
+}

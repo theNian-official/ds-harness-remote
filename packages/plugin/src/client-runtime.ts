@@ -1,0 +1,2398 @@
+import type { ServerResponse } from 'node:http'
+import { DesktopWorkspaceDownload } from './desktop-workspace-download.js'
+import { parseCodexSessionId } from './codex/session-id.js'
+import { uploadRemoteBuffer } from './remote-file-upload.js'
+import { workspaceUploadMaxBytes } from './workspace-transfer-limits.js'
+import { uploadLocalMentions } from './local-mention-upload.js'
+import type { ControlResult } from './control-result.js'
+import { AgentAcpClient, CodexRemoteClient } from '@ds-harness-remote/client-core'
+import { attentionAckUnreadRequestSchema } from '@ds-harness-remote/protocol'
+import { ClientAttentionFollow } from './client-attention.js'
+import { dshWebServicePortsSchema, type PluginRouteCallResult } from '@ds-harness-remote/protocol'
+import type { RtcPeerConnectionFactory } from '@ds-harness-remote/webrtc'
+import type { AcpVirtualWorkspaceView } from './acp/virtual-harness.js'
+import { acpCwdWorkspaceId, AcpVirtualHarness, discoverAcpVirtualWorkspaces } from './acp/virtual-harness.js'
+import type { HarnessMode } from './harness-target.js'
+import { hasAcpFeature, probeRemoteHostFeatures, remoteHostFeatures } from './client-capabilities.js'
+import { ClientCodexStreams } from './client-codex-streams.js'
+import { ClientConnection } from './client-connection.js'
+import { ClientReconnect } from './client-reconnect.js'
+import { ClientControl } from './client-control.js'
+import type {
+  CodexLoopbackStream,
+  ConnectedRemote,
+  ConnectionProgressState,
+  HostAuthorizationControl,
+  HostConnectionHandle,
+  RemoteDeviceView,
+  RemoteDirectoryListing,
+  RemoteHostFeatures,
+  RemoteWorkspaceSelection,
+  RemoteWorkspaceView,
+} from './client-runtime-contract.js'
+import { ClientModeError, UploadSizeError, HOST_AUTHORIZATION_ERRORS, fail, record, shortId } from './client-runtime-contract.js'
+import {
+  readRemoteWorkspaceBaseline,
+  remoteWorkspaceTitle,
+  workspaceRecordId,
+} from './client-workspace-queries.js'
+import type { CodexVirtualWorkspaceView } from './codex/virtual-harness.js'
+import {
+  codexProjectWorkspaceId,
+  CodexVirtualHarness,
+  discoverCodexVirtualWorkspaces,
+} from './codex/virtual-harness.js'
+import type { ResolvedConfig } from './config.js'
+import type { HostWebServerLike } from './control-route.js'
+import { registerControlRoute } from './control-route.js'
+import { harnessSessionGeneration } from './harness-version.js'
+import type { HostIdentity, IdentityStore } from './identity-store.js'
+import { uuidV7 } from './ids.js'
+import type { SafeLogger } from './logging.js'
+import { LoopbackPreview } from './loopback-preview.js'
+import { RemoteTypertGateway } from './remote-typert-gateway.js'
+import {
+  AcpSessionHistoryCache,
+  CodexSessionHistoryCache,
+  RemoteSessionHistoryCache,
+} from './session-history-cache.js'
+import { safeErrorCode } from './safe-error.js'
+import { RemoteSessionTools, type SessionToolOperation } from './remote-session-tools.js'
+import type { AccountVerification, OAuthProvider } from './server-api.js'
+import { ClientServerApi } from './server-api.js'
+import type { TypertGatewayLike } from './typert-gateway-contract.js'
+import { TypertGatewaySwitch } from './typert-gateway-switch.js'
+import type { WeriftFactoryOptions } from './werift-rtc.js'
+import { loadNodeRtcFactory } from './werift-rtc.js'
+import type { BorrowTransport } from './model-share/index.js'
+import {
+  MODEL_SHARE_ATTACH_MAX_BYTES,
+  modelShareChunkResponseSchema,
+  modelShareListResponseSchema,
+  modelShareOpenResponseSchema,
+} from './model-share/index.js'
+
+const DEFAULT_POOL_IDLE_TIMEOUT_MS = 45_000
+
+interface PeerLeases {
+  ui: boolean
+  tools: number
+  /**
+   * Borrowed model streams holding this connection.
+   *
+   * Counted like `tools`, but held for the whole stream rather than one call:
+   * the idle timer and every close decision must treat it as ownership, or a
+   * borrowed reply would be closed out from under its provider.
+   */
+  borrow: number
+}
+
+interface PeerDialWaiter {
+  foreground: boolean
+  leaseKind: 'tool' | 'borrow' | 'none'
+  resolve: (remote: ConnectedRemote) => void
+  reject: (error: unknown) => void
+  cleanup: () => void
+}
+
+interface PeerDialAttempt {
+  readonly targetDeviceId: string
+  readonly controller: AbortController
+  readonly waiters: Set<PeerDialWaiter>
+  foreground: boolean
+  progressRunId?: number
+  attachProgress?: (runId: number | undefined) => void
+  aborted: boolean
+  settled: Promise<void>
+}
+
+interface PeerConnectionSlot {
+  readonly targetDeviceId: string
+  remote?: ConnectedRemote
+  dial?: PeerDialAttempt
+  idleTimer?: ReturnType<typeof setTimeout>
+  gatewayBaseUrl?: string
+}
+
+interface GatewayPoolState {
+  parallelConnections?: boolean
+  probeFlight?: Promise<void>
+  resolveProbe?: () => void
+  legacyActiveHostId?: string
+  readonly legacyWaiters: Set<() => void>
+}
+
+function waitCancellable(promise: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (signal === undefined) return promise
+  if (signal.aborted) return Promise.reject(new ClientModeError('CANCELLED', 'The Remote connection request was superseded or closed.'))
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => reject(new ClientModeError('CANCELLED', 'The Remote connection request was superseded or closed.'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    void promise.then(
+      () => { signal.removeEventListener('abort', onAbort); resolve() },
+      error => { signal.removeEventListener('abort', onAbort); reject(error) },
+    )
+  })
+}
+
+function isRemoteAlive(remote: ConnectedRemote): boolean {
+  return remote.client.getStats?.().connected !== false
+}
+
+export class ClientModeRuntime {
+  private async connect(targetDeviceId: string, signal?: AbortSignal): Promise<ConnectedRemote> {
+    const lifetime = this.remoteLifetime.signal
+    const connectionSignal = signal === undefined ? lifetime : AbortSignal.any([lifetime, signal])
+    return this.acquirePeerRemote(targetDeviceId, connectionSignal, { foreground: true, leaseKind: 'tool' })
+  }
+
+  async handleControl(endpoint: string, payload: unknown, signal: AbortSignal): Promise<ControlResult<unknown>> {
+    if (endpoint === 'workspace.download.ticket') {
+      try {
+        return { ok: true, value: this.workspaceDownload.issue(payload) }
+      } catch (error) {
+        return fail(error)
+      }
+    }
+    return this.control.handleControl(endpoint, payload, signal)
+  }
+
+  serveWorkspaceDownload(ticket: string, response: ServerResponse): Promise<void> {
+    return this.workspaceDownload.serve(ticket, response)
+  }
+
+  private readonly workspaceDownload = new DesktopWorkspaceDownload(() => this.activeRemote())
+  private readonly connection: ClientConnection
+  private readonly control: ClientControl
+  private readonly codexStreamBridge: ClientCodexStreams
+
+  private preview?: LoopbackPreview
+  private identity?: HostIdentity
+  private identityLoadFlight?: Promise<HostIdentity>
+  private started = false
+  private defaultHostAuthorization?: Promise<void>
+  private clientAuthorizationEpoch = 0
+  private connected?: ConnectedRemote
+  private readonly attentionFollow: ClientAttentionFollow
+  private pendingWorkspaceSelection?: RemoteWorkspaceSelection
+  private codexVirtual?: CodexVirtualHarness
+  private codexVirtualSelection?: { targetDeviceId: string; workspaceId: string }
+  private readonly codexOpenedSessions = new Map<string, string>()
+  private codexOpenGeneration = 0
+  private cursorVirtual?: AcpVirtualHarness
+  private cursorVirtualSelection?: { targetDeviceId: string; workspaceId: string; backend: string }
+  private readonly acpOpenedSessions = new Map<string, string>()
+  private acpVirtualBackend = 'cursor'
+  private readonly remoteHistoryCaches = new Map<string, RemoteSessionHistoryCache>()
+  private readonly codexHistoryCaches = new Map<string, CodexSessionHistoryCache>()
+  private readonly acpHistoryCaches = new Map<string, AcpSessionHistoryCache>()
+  private readonly gatewaySwitch: TypertGatewaySwitch
+  private readonly codexStreams = new Map<string, CodexLoopbackStream>()
+  private connectionProgress?: ConnectionProgressState
+  private connectionProgressRun = 0
+  private closed = false
+  private sessionLifetime = new AbortController()
+  private remoteLifetime = new AbortController()
+  private selectionLifetime = new AbortController()
+  private readonly peerSlots = new Map<string, PeerConnectionSlot>()
+  private readonly remoteLeases = new Map<ConnectedRemote, PeerLeases>()
+  /** Borrowed streams listening for this connection dropping. */
+  private readonly peerDropListeners = new Map<ConnectedRemote, Set<() => void>>()
+  private readonly gatewayStates = new Map<string, GatewayPoolState>()
+  private poolIdleTimeoutMs = DEFAULT_POOL_IDLE_TIMEOUT_MS
+  private readonly reconnect: ClientReconnect
+  private readonly featureProbePromises = new WeakMap<object, Promise<RemoteHostFeatures>>()
+  private recoverable?: ConnectedRemote
+  private recoveryGeneration = 0
+  private clientAuthRequired = false
+
+  private noteClientAuthFailure(error: unknown): void {
+    if (error instanceof Error && 'code' in error && typeof error.code === 'string'
+      && (error.code === 'AUTH_REQUIRED' || HOST_AUTHORIZATION_ERRORS.has(error.code))) {
+      this.clientAuthRequired = true
+    }
+  }
+  private readonly sessionTools = new RemoteSessionTools((hostId, signal, query) => this.withToolRemote(hostId, signal, query))
+
+  runSessionTool(operation: SessionToolOperation, args: unknown, signal: AbortSignal): Promise<unknown> {
+    this.assertHostAuthorizationForDeviceDiscovery()
+    if (this.closed) throw new ClientModeError('CANCELLED', 'The Remote runtime is closed.')
+    return this.sessionTools.run(operation, args, signal)
+  }
+
+  /**
+   * Read one local image for a borrowed call.
+   *
+   * Injected by the plugin runtime, which can reach the ttachments service.
+   */
+  modelShareImageReader?: (ref: { attachmentId: string; mediaType?: string }, signal?: AbortSignal) =>
+    Promise<{ ref: { mediaType: string }; data: Uint8Array }>
+
+  /**
+   * Current display name of one device, as the Remote UI shows it.
+   *
+   * Connected peers are answered from the host status without a network round
+   * trip; otherwise the device directory is asked once. Returns `undefined`
+   * rather than a placeholder so the caller keeps its own fallback — a wrong
+   * name is worse than a cached one.
+   */
+  async deviceName(deviceId: string): Promise<string | undefined> {
+    const connected = this.host?.hostStatus().connectedClients?.find(peer => peer.deviceId === deviceId)
+    if (connected?.name !== undefined && connected.name.trim() !== '') return connected.name
+    try {
+      const devices = await this.devices()
+      const match = devices.find(device => device.deviceId === deviceId)
+      return match?.name !== undefined && match.name.trim() !== '' ? match.name : undefined
+    } catch {
+      // Discovery can be disabled or the Server unreachable; the caller falls
+      // back to the name cached in the borrow policy.
+      return undefined
+    }
+  }
+
+  createModelShareTransport(hostId: string, hostName: string): BorrowTransport {
+    let held: { remote: ConnectedRemote; controller: AbortController; unsubscribeDrop: () => void } | undefined
+    let acquiring: { promise: Promise<{ remote: ConnectedRemote; signal: AbortSignal }>; controller: AbortController } | undefined
+    let generation = 0
+    interface BorrowStreamEntry {
+      connection: { remote: ConnectedRemote; signal: AbortSignal }
+      closeSent: boolean
+    }
+    const streams = new Map<string, BorrowStreamEntry>()
+    // A stream has several independent cancel paths (adapter abort, transport
+    // release, generation change). They share one entry so the Host sees at
+    // most one `model.share.close` per stream.
+    const closeStream = async (streamId: string, entry: BorrowStreamEntry, signal = entry.connection.signal): Promise<void> => {
+      if (entry.closeSent) return
+      entry.closeSent = true
+      await entry.connection.remote.client.rpc('model.share.close', { streamId }, signal).catch(() => undefined)
+    }
+
+    const releaseHeld = (remote?: ConnectedRemote, releaseSlot = true): void => {
+      const target = remote ?? held?.remote
+      if (held !== undefined && (remote === undefined || held.remote === remote)) {
+        held.unsubscribeDrop()
+        held.controller.abort(new ClientModeError('CANCELLED', 'The borrowed-stream connection was released.'))
+        held = undefined
+      }
+      if (releaseSlot && target !== undefined) {
+        this.releaseBorrowRemote(target)
+      }
+    }
+
+    const acquire = async (expectedGeneration?: number): Promise<{ remote: ConnectedRemote; signal: AbortSignal }> => {
+      const guardActive = (): void => {
+        if (this.closed || this.sessionLifetime.signal.aborted
+          || (expectedGeneration !== undefined && expectedGeneration !== generation)) {
+          throw new ClientModeError('CANCELLED', 'The borrowed-stream connection was released.')
+        }
+      }
+      guardActive()
+      if (held !== undefined) {
+        if (isRemoteAlive(held.remote) && this.peerSlots.get(hostId)?.remote === held.remote) {
+          return {
+            remote: held.remote,
+            signal: AbortSignal.any([this.sessionLifetime.signal, held.controller.signal]),
+          }
+        }
+        releaseHeld(held.remote, true)
+      }
+      if (acquiring !== undefined) {
+        const current = await acquiring.promise
+        guardActive()
+        return current
+      }
+      const acquiredGeneration = generation
+      const controller = new AbortController()
+      const acquireSignal = AbortSignal.any([this.sessionLifetime.signal, controller.signal])
+      const promise = (async () => {
+        const remote = await this.acquireBorrowRemote(hostId, acquireSignal)
+        if (generation !== acquiredGeneration || this.closed || this.sessionLifetime.signal.aborted) {
+          this.releaseBorrowRemote(remote)
+          throw new ClientModeError('CANCELLED', 'The borrowed-stream connection was released.')
+        }
+        let listeners = this.peerDropListeners.get(remote)
+        if (listeners === undefined) {
+          listeners = new Set()
+          this.peerDropListeners.set(remote, listeners)
+        }
+        const onDrop = () => {
+          if (held?.remote === remote) releaseHeld(remote, false)
+        }
+        listeners.add(onDrop)
+        const unsubscribeDrop = () => {
+          const set = this.peerDropListeners.get(remote)
+          if (set === undefined) return
+          set.delete(onDrop)
+          if (set.size === 0) this.peerDropListeners.delete(remote)
+        }
+        held = { remote, controller, unsubscribeDrop }
+        return {
+          remote,
+          signal: AbortSignal.any([this.sessionLifetime.signal, controller.signal]),
+        }
+      })()
+      acquiring = { promise, controller }
+      try {
+        const result = await promise
+        guardActive()
+        return result
+      } finally {
+        if (acquiring?.promise === promise) acquiring = undefined
+      }
+    }
+
+    return {
+      hostId,
+      hostName,
+      models: () => [],
+      list: async () => {
+        const callGeneration = generation
+        const connection = await acquire(callGeneration)
+        if (generation !== callGeneration) {
+          throw new ClientModeError('CANCELLED', 'The borrowed-stream connection was released.')
+        }
+        const response = modelShareListResponseSchema.parse(
+          await connection.remote.client.rpc('model.share.list', {}, connection.signal),
+        )
+        return response
+      },
+      copyImage: async (ref, streamId, signal) => {
+        const callGeneration = generation
+        const read = this.modelShareImageReader
+        if (read === undefined) {
+          throw new ClientModeError('CANCELLED', 'This machine has no attachment store to read the image from.')
+        }
+        const stored = await read(ref as never, signal)
+        if (generation !== callGeneration) {
+          throw new ClientModeError('CANCELLED', 'The borrowed-stream connection was released.')
+        }
+        if (stored.data.byteLength > MODEL_SHARE_ATTACH_MAX_BYTES) {
+          const limitMb = (MODEL_SHARE_ATTACH_MAX_BYTES / 1024 ** 2).toFixed(1)
+          throw new ClientModeError(
+            'INVALID_MESSAGE',
+            `This image is about ${(stored.data.byteLength / 1024 ** 2).toFixed(1)} MiB, over the ${limitMb} MiB per-image limit for borrowing a remote model. Compress or crop it, or use a local model for this image.`,
+          )
+        }
+
+        const connection = await acquire(callGeneration)
+        if (generation !== callGeneration) {
+          throw new ClientModeError('CANCELLED', 'The borrowed-stream connection was released.')
+        }
+        let entry = streams.get(streamId)
+        if (entry === undefined) {
+          entry = { connection, closeSent: false }
+          streams.set(streamId, entry)
+        }
+        const attachSignal = signal === undefined
+          ? entry.connection.signal
+          : AbortSignal.any([signal, entry.connection.signal])
+        signal?.throwIfAborted()
+        const result = await entry.connection.remote.client.rpc('model.share.attach', {
+          streamId,
+          attachmentId: `${streamId}:${String(ref.attachmentId)}`,
+          mediaType: stored.ref.mediaType,
+          data: Buffer.from(stored.data).toString('base64'),
+        }, attachSignal) as { attachmentId?: unknown; code?: unknown; message?: unknown }
+        if (generation !== callGeneration) {
+          streams.delete(streamId)
+          void closeStream(streamId, entry, this.sessionLifetime.signal)
+          throw new ClientModeError('CANCELLED', 'The borrowed-stream connection was released.')
+        }
+        if (typeof result?.attachmentId !== 'string') {
+          const detail = typeof result?.message === 'string' ? ` ${result.message}` : ''
+          throw new ClientModeError('INVALID_MESSAGE', `The lending Host could not accept the image.${detail}`)
+        }
+        return {
+          attachmentId: result.attachmentId,
+          mediaType: stored.ref.mediaType,
+          bytes: stored.data.byteLength,
+        }
+      },
+      open: async (request, signal) => {
+        const openGeneration = generation
+        const connection = await acquire(openGeneration)
+        if (generation !== openGeneration) throw new ClientModeError('CANCELLED', 'The borrowed-stream connection was released.')
+        signal?.throwIfAborted()
+        // Register before the RPC: a cancel arriving while the Host is still
+        // reading policy or request attachments must be able to close this
+        // pending stream instead of racing past it.
+        let entry = streams.get(request.streamId)
+        if (entry === undefined) {
+          entry = { connection, closeSent: false }
+          streams.set(request.streamId, entry)
+        }
+        const openSignal = signal === undefined
+          ? entry.connection.signal
+          : AbortSignal.any([entry.connection.signal, signal])
+        let result: unknown
+        try {
+          result = await entry.connection.remote.client.rpc('model.share.open', request, openSignal)
+        } catch (error) {
+          streams.delete(request.streamId)
+          void closeStream(request.streamId, entry, this.sessionLifetime.signal)
+          throw error
+        }
+        if (generation !== openGeneration) {
+          streams.delete(request.streamId)
+          await closeStream(request.streamId, entry, this.sessionLifetime.signal)
+          throw new ClientModeError('CANCELLED', 'The borrowed-stream connection was released.')
+        }
+        const parsed = modelShareOpenResponseSchema.safeParse(result)
+        if (!parsed.success || parsed.data.streamId !== request.streamId) {
+          streams.delete(request.streamId)
+          void closeStream(request.streamId, entry, this.sessionLifetime.signal)
+          throw new ClientModeError('INVALID_MESSAGE', 'The lending Host returned an unexpected stream id.')
+        }
+        return parsed.data
+      },
+      drain: async (streamId, waitMs) => {
+        const entry = streams.get(streamId)
+        if (entry === undefined) throw new ClientModeError('TRANSPORT_CLOSED', 'The borrowed-stream connection is unavailable.', true)
+        const response = modelShareChunkResponseSchema.parse(await entry.connection.remote.client.rpc('model.share.chunk', { streamId, waitMs }, entry.connection.signal))
+        if (response.streamId !== streamId) throw new ClientModeError('INVALID_MESSAGE', 'The lending Host returned an unexpected stream id.')
+        return response
+      },
+      close: async streamId => {
+        const entry = streams.get(streamId)
+        streams.delete(streamId)
+        if (entry !== undefined) await closeStream(streamId, entry)
+      },
+      release: () => {
+        generation += 1
+        acquiring?.controller.abort(new ClientModeError('CANCELLED', 'The borrowed-stream connection was released.'))
+        for (const [streamId, entry] of streams) {
+          void closeStream(streamId, entry, this.sessionLifetime.signal)
+        }
+        streams.clear()
+        releaseHeld()
+      },
+    }
+  }
+  constructor(
+    private readonly config: ResolvedConfig,
+    private readonly identities: IdentityStore,
+    private readonly server: ClientServerApi,
+    typertGateway: TypertGatewayLike,
+    private readonly logger: SafeLogger,
+    private readonly host?: HostAuthorizationControl,
+    private readonly rtcFactoryProvider: (options?: WeriftFactoryOptions) => Promise<RtcPeerConnectionFactory | undefined> = loadNodeRtcFactory,
+  ) {
+    const owner = this
+    this.reconnect = new ClientReconnect(config.reconnect)
+    this.connection = new ClientConnection({
+      get connectionProgressRun() { return owner.connectionProgressRun },
+      set connectionProgressRun(value) { owner.connectionProgressRun = value },
+      get connectionProgress() { return owner.connectionProgress },
+      set connectionProgress(value) { owner.connectionProgress = value },
+      requireIdentity: (...args) => owner.requireIdentity(...args),
+      get server() { return owner.server },
+      get config() { return owner.config },
+      get rtcFactoryProvider() { return owner.rtcFactoryProvider },
+      get logger() { return owner.logger },
+      get identities() { return owner.identities },
+      beforeGatewayConnect: (gatewayBaseUrl, targetDeviceId, signal, options) =>
+        owner.beforeGatewayConnect(gatewayBaseUrl, targetDeviceId, signal, options),
+      onGatewayParallelConnections: (gatewayBaseUrl, supported) =>
+        owner.onGatewayParallelConnections(gatewayBaseUrl, supported),
+      bindDialProgress: (targetDeviceId, signal, attach, initialRunId) =>
+        owner.bindDialProgress(targetDeviceId, signal, attach, initialRunId),
+    })
+    this.control = new ClientControl({
+      detailedStatus: (...args) => owner.detailedStatus(...args),
+      devices: (...args) => owner.devices(...args),
+      get server() { return owner.server },
+      authorizeClientWithAccount: (...args) => owner.authorizeClientWithAccount(...args),
+      startClientOAuthQrLogin: (...args) => owner.startClientOAuthQrLogin(...args),
+      pollClientOAuthQrLogin: (...args) => owner.pollClientOAuthQrLogin(...args),
+      activeRemote: (...args) => owner.activeRemote(...args),
+      get preview() { return owner.preview },
+      set preview(value) { owner.preview = value },
+      listRemoteDirectory: (...args) => owner.listRemoteDirectory(...args),
+      listRemoteWorkspaces: (...args) => owner.listRemoteWorkspaces(...args),
+      listCodexWorkspaces: (...args) => owner.listCodexWorkspaces(...args),
+      openRemoteWorkspace: (...args) => owner.openRemoteWorkspace(...args),
+      openCodexWorkspace: (...args) => owner.openCodexWorkspace(...args),
+      createCodexWorkspace: (...args) => owner.createCodexWorkspace(...args),
+      listCursorWorkspaces: (...args) => owner.listCursorWorkspaces(...args),
+      openCursorWorkspace: (...args) => owner.openCursorWorkspace(...args),
+      createCursorWorkspace: (...args) => owner.createCursorWorkspace(...args),
+      consumeWorkspaceSelection: (...args) => owner.consumeWorkspaceSelection(...args),
+      ackAttentionUnread: (...args) => owner.ackAttentionUnread(...args),
+      activeCodexRemote: (...args) => owner.codexStreamBridge.activeCodexRemote(...args),
+      requireLocalCodex: (...args) => owner.codexStreamBridge.requireLocalCodex(...args),
+      localCodexAvailable: (...args) => owner.codexStreamBridge.localCodexAvailable(...args),
+      pluginRoute: (...args) => owner.pluginRoute(...args),
+      openCodexStream: (...args) => owner.codexStreamBridge.openCodexStream(...args),
+      nextCodexFrames: (...args) => owner.codexStreamBridge.nextCodexFrames(...args),
+      closeCodexStream: (...args) => owner.codexStreamBridge.closeCodexStream(...args),
+      get host() { return owner.host },
+      setHostAuthorization: (...args) => owner.setHostAuthorization(...args),
+      setMode: (...args) => owner.setMode(...args),
+    })
+    this.codexStreamBridge = new ClientCodexStreams({
+      activeRemote: (...args) => owner.activeRemote(...args),
+      get codexStreams() { return owner.codexStreams },
+      get host() { return owner.host },
+    })
+
+    this.gatewaySwitch = new TypertGatewaySwitch(typertGateway)
+    this.attentionFollow = new ClientAttentionFollow(logger)
+  }
+
+  async start(): Promise<void> {
+    if (this.closed) throw new Error('client remote-mode runtime is closed')
+    this.started = true
+    if (this.host?.hostStatus().pairingHostOnly) { this.gatewaySwitch.install(); return }
+    const identity = await this.ensureIdentity()
+    this.gatewaySwitch.install()
+    this.logger.info('client remote-mode identity ready', {
+      deviceId: shortId(identity.deviceId),
+      fingerprint: identity.fingerprint,
+    })
+    // A previously authorized Client should make the local Host controllable
+    // on startup as well. Do not register an anonymous Client just to probe:
+    // only persisted Client credentials opt into this default.
+    if (this.config.hostControl?.enabled !== false
+      && this.host !== undefined
+      && this.server.hasStoredAuthorization !== undefined) {
+      try {
+        if (await this.server.hasStoredAuthorization()) {
+          await this.authorizeHostByDefault()
+        }
+      } catch (error) {
+        this.logger.warn('automatic Host authorization failed', { code: safeErrorCode(error) })
+      }
+    }
+  }
+
+  setHostControlEnabled(enabled: boolean): void {
+    this.config.hostControl = { enabled }
+  }
+
+  authorizeHostByDefault(): Promise<void> {
+    if (this.defaultHostAuthorization) return this.defaultHostAuthorization
+    const pending = this.ensureHostAuthorization().finally(() => {
+      if (this.defaultHostAuthorization === pending) this.defaultHostAuthorization = undefined
+    })
+    this.defaultHostAuthorization = pending
+    return pending
+  }
+
+  private invalidateHostEnrollment(): void {
+    this.clientAuthorizationEpoch++
+    this.defaultHostAuthorization = undefined
+  }
+
+  private async ensureHostAuthorization(): Promise<void> {
+    const epoch = this.clientAuthorizationEpoch
+    try {
+      if (this.host === undefined) return
+      if (this.config.hostControl?.enabled === false) return
+      const status = this.host.hostStatus()
+      if (status.pairingHostOnly) return
+      if (!status.accountRequired) {
+        if (this.host.hasUsableStoredAuthorization) {
+          if (await this.host.hasUsableStoredAuthorization()) return
+        } else if (status.authorized || await this.host.hasStoredAuthorization?.()) return
+      }
+      if (epoch === this.clientAuthorizationEpoch) await this.enrollLocalHost(this.host, status.deviceId, true)
+    } catch (error) {
+      this.logger.warn('automatic Host authorization failed', { code: safeErrorCode(error) })
+    }
+  }
+
+  registerControl(connection: HostConnectionHandle, webServer?: HostWebServerLike): () => Promise<void> {
+    return registerControlRoute(connection, (endpoint, payload, signal) => this.handleControl(endpoint, payload, signal), webServer, undefined,
+      (ticket, response) => this.serveWorkspaceDownload(ticket, response))
+  }
+
+  status(): Record<string, unknown> {
+    const targetStatus = this.gatewaySwitch.status()
+    return {
+      available: this.config.serverUrl !== undefined,
+      identityReady: this.identity !== undefined,
+      deviceId: this.identity?.deviceId,
+      deviceName: this.identity?.name,
+      serverUrl: this.config.serverUrl,
+      ...targetStatus,
+      connected: this.connected !== undefined,
+      binaryWorkspaceDownload: this.connected?.features.binaryWorkspaceDownload === true,
+      recoveryGeneration: this.recoveryGeneration,
+      ...(this.clientAuthRequired && !this.connected && targetStatus.mode === 'remote' ? { clientAuthRequired: true } : {}),
+      transport: this.connected?.client.getStats().mode ?? 'Disconnected',
+      connectedTargetDeviceId: this.connected?.target.deviceId,
+      preferredTransports: this.config.forceRelay ? ['relay'] : ['lan', 'p2p', 'turn', 'relay'],
+      ...(this.connectionProgress === undefined ? {} : {
+        connectionProgress: {
+          targetDeviceId: this.connectionProgress.targetDeviceId,
+          phase: this.connectionProgress.phase,
+          ...(this.connectionProgress.activeTransports === undefined
+            ? {}
+            : { activeTransports: [...this.connectionProgress.activeTransports] }),
+        },
+      }),
+      remoteFeatures: this.connected?.features ?? remoteHostFeatures(),
+      ...(this.attentionFollow.snapshot() === undefined ? {} : { attention: this.attentionFollow.snapshot() }),
+      ...(this.pendingWorkspaceSelection === undefined
+        ? {}
+        : { workspaceSelection: { ...this.pendingWorkspaceSelection } }),
+      backend: this.cursorVirtual !== undefined
+        ? this.acpVirtualBackend
+        : this.codexVirtual === undefined ? 'harness' : 'codex',
+      hostAuthorizationAvailable: this.host !== undefined,
+      ...(this.host === undefined ? {} : { host: this.host.hostStatus() }),
+    }
+  }
+
+  private async closePreview(): Promise<void> {
+    const preview = this.preview; this.preview = undefined
+    await preview?.close()
+  }
+
+  /** Observe only the existing borrower lease; never dial or select a workspace. */
+  async modelShareConnection(hostId: string, includeDetails = false) {
+    const dial = this.peerSlots.get(hostId)?.dial
+    const connecting = !this.closed && dial !== undefined && !dial.aborted && [...dial.waiters].some(waiter => waiter.leaseKind === 'borrow')
+    const disconnected = { connected: false, transport: 'Disconnected' as const, ...(connecting ? { connecting: true } : {}) }
+    const remote = this.peerSlots.get(hostId)?.remote
+    const isCurrent = (): boolean => !this.closed && remote !== undefined
+      && this.peerSlots.get(hostId)?.remote === remote
+      && (this.remoteLeases.get(remote)?.borrow ?? 0) > 0
+      && isRemoteAlive(remote)
+    if (remote === undefined || !isCurrent()) return disconnected
+    const details = includeDetails ? await remote.transport.connectionDetails() : undefined
+    // Stats may resolve after a disconnect, replacement, or borrower withdrawal.
+    if (!isCurrent()) return disconnected
+    return {
+      connected: true,
+      transport: remote.client.getStats().mode,
+      ...(details === undefined || this.identity === undefined ? {} : {
+        network: {
+          ...details,
+          local: { deviceId: this.identity.deviceId, name: this.identity.name, platform: process.platform },
+          remote: { deviceId: remote.target.deviceId, name: remote.target.name, platform: remote.target.platform },
+        },
+      }),
+    }
+  }
+
+  private async detailedStatus(): Promise<Record<string, unknown>> {
+    const connected = this.connected
+    if (connected === undefined || this.identity === undefined) return this.status()
+    const details = await connected.transport.connectionDetails()
+    if (this.connected !== connected) return this.status()
+    return {
+      ...this.status(),
+      network: {
+        ...details,
+        local: {
+          deviceId: this.identity.deviceId,
+          name: this.identity.name,
+          platform: process.platform,
+        },
+        remote: {
+          deviceId: connected.target.deviceId,
+          name: connected.target.name,
+          platform: connected.target.platform,
+        },
+      },
+    }
+  }
+
+  async devices(signal?: AbortSignal): Promise<RemoteDeviceView[]> {
+    signal = signal === undefined ? this.remoteLifetime.signal : AbortSignal.any([signal, this.remoteLifetime.signal])
+    signal?.throwIfAborted()
+    if (this.closed) throw new ClientModeError('CANCELLED', 'The Remote runtime is closed.')
+    this.assertHostAuthorizationForDeviceDiscovery()
+    await this.ensureIdentity()
+    const devices: RemoteDeviceView[] = []
+    for await (const page of this.server.devicePages(signal)) {
+      const remoteDevices = page.filter(device => device.deviceId !== this.host?.hostStatus().deviceId)
+      const resolved: RemoteDeviceView[] = new Array(remoteDevices.length)
+      let next = 0
+      let failed = false
+      // Bound authorization/presence fan-out even when an older Server ignores
+      // pagination. Finish this page before fetching the next one.
+      const workers = await Promise.allSettled(Array.from({ length: Math.min(8, remoteDevices.length) }, async () => {
+        try {
+          while (!failed && next < remoteDevices.length) {
+            signal.throwIfAborted()
+            this.assertHostAuthorizationForDeviceDiscovery()
+            const index = next++
+            const device = remoteDevices[index]!
+            await this.connection.authorizeHostPeer(device, signal)
+            const presence = await this.server.presenceFor(device.deviceId, signal).catch(() => ({ online: false }))
+            signal.throwIfAborted()
+            this.assertHostAuthorizationForDeviceDiscovery()
+            resolved[index] = { ...device, ...presence }
+          }
+        } catch (error) { failed = true; throw error }
+      }))
+      signal.throwIfAborted()
+      this.assertHostAuthorizationForDeviceDiscovery()
+      const failure = workers.find(result => result.status === 'rejected')
+      if (failure?.status === 'rejected') throw failure.reason
+      devices.push(...resolved)
+    }
+    signal.throwIfAborted()
+    this.assertHostAuthorizationForDeviceDiscovery()
+    return devices
+  }
+
+  /**
+   * Device discovery is exposed through the local app control route. When this
+   * installation also runs a Host, keep that route closed after the Host's
+   * Server credential has become terminally invalid. The Client credential can
+   * remain usable for a short time after a revoke, so checking only
+   * `ClientServerApi.listDevices()` would otherwise leak the device directory
+   * from a Host that the user has already been told to re-authorize.
+   */
+  private assertHostAuthorizationForDeviceDiscovery(): void {
+    const status = this.host?.hostStatus()
+    if (status?.pairingHostOnly) throw new ClientModeError('DEVICE_SCOPE_REQUIRED', 'This Host only accepts incoming Remote connections.')
+    if (status === undefined || status.error === undefined || !HOST_AUTHORIZATION_ERRORS.has(status.error)) return
+    const message = status.error === 'DEVICE_REVOKED'
+      ? 'The local Host was revoked on the Server. Sign out and authorize this Host again.'
+      : 'The local Host authorization is no longer valid. Sign out and authorize this Host again.'
+    throw new ClientModeError(status.error, message)
+  }
+
+  async authorizeClientWithAccount(email: string, password: string, verification?: AccountVerification): Promise<unknown> {
+    const authorization = await this.server.authorizeWithAccount(await this.ensureIdentity(), email, password, async authorizationReset => {
+      this.identity = await this.identities.reset(this.config.deviceName, { authorizationReset })
+      return this.identity
+    }, verification)
+    this.invalidateHostEnrollment()
+    await this.authorizeHostByDefault()
+    this.clientAuthRequired = false
+    this.logger.info('Client account authorized')
+    return authorization
+  }
+
+  async startClientOAuthQrLogin(provider: OAuthProvider): Promise<unknown> {
+    return this.server.startOAuthQrLogin(provider)
+  }
+
+  async pollClientOAuthQrLogin(qrId: string): Promise<unknown> {
+    let result: Awaited<ReturnType<ClientServerApi['pollOAuthQrLogin']>>
+    try {
+      result = await this.server.pollOAuthQrLogin(await this.ensureIdentity(), qrId, async authorizationReset => {
+        this.identity = await this.identities.reset(this.config.deviceName, { authorizationReset })
+        this.server.bindIdentity(this.identity)
+        this.logger.info('Rotated revoked Client identity before QR authorization retry')
+        return this.identity
+      })
+    } catch (error) {
+      this.logger.warn('Client QR login failed', { code: safeErrorCode(error) })
+      throw error
+    }
+    if (result.status === 'complete') this.logger.info('Client account authorized with QR login')
+    if (result.status === 'complete') {
+      this.invalidateHostEnrollment()
+      this.clientAuthRequired = false
+      await this.authorizeHostByDefault()
+    }
+    return result
+  }
+
+  async clearClientAuthorization(): Promise<void> {
+    this.invalidateHostEnrollment()
+    this.sessionTools.invalidate()
+    this.abortSessionLifetime()
+    const cleanup = Promise.allSettled([this.leaveRemote(), this.closeAllPooledConnections()])
+    this.codexOpenedSessions.clear()
+    this.acpOpenedSessions.clear()
+    this.clearHistoryCaches()
+    if (this.identity === undefined) {
+      const [cleanupResults] = await Promise.all([cleanup, this.server.clearAuthorization()])
+      if (this.started && !this.closed && !this.host?.hostStatus().pairingHostOnly) {
+        await this.ensureIdentity()
+      }
+      const cleanupFailure = cleanupResults.find(result => result.status === 'rejected')
+      if (cleanupFailure?.status === 'rejected') throw cleanupFailure.reason
+      return
+    }
+    const [cleanupResults, revokeResults] = await Promise.all([
+      cleanup,
+      Promise.allSettled([this.server.revokeCurrentDevice()]),
+    ])
+    // A Host-only installation never creates a Client identity on logout.
+    if (this.host?.hostStatus().pairingHostOnly) this.identity = undefined
+    else { this.identity = await this.identities.reset(this.config.deviceName); this.server.bindIdentity(this.identity) }
+    const cleanupFailure = cleanupResults.find(result => result.status === 'rejected')
+    if (cleanupFailure?.status === 'rejected') throw cleanupFailure.reason
+    const revokeFailure = revokeResults.find(result => result.status === 'rejected')
+    if (revokeFailure?.status === 'rejected') throw revokeFailure.reason
+  }
+
+  async setHostAuthorization(enabled: boolean): Promise<unknown> {
+    if (this.host === undefined) throw new ClientModeError('METHOD_NOT_ALLOWED', 'This plugin is not running as a Host.')
+    if (!enabled) {
+      await this.host.clearHostAuthorization()
+      return this.status()
+    }
+    await this.enrollLocalHost(this.host, this.host.hostStatus().deviceId, false)
+    return this.status()
+  }
+
+  private async enrollLocalHost(host: HostAuthorizationControl, hostId: string | undefined, automatic: boolean): Promise<void> {
+    const epoch = this.clientAuthorizationEpoch
+    const client = await this.ensureIdentity()
+    let credentials = await this.server.authenticate(client)
+    const assertCurrent = (): void => {
+      const status = host.hostStatus()
+      if (epoch !== this.clientAuthorizationEpoch || this.closed || this.identity?.deviceId !== client.deviceId || status.deviceId !== hostId
+        || status.pairingHostOnly || (automatic && this.config.hostControl?.enabled === false)) {
+        throw new ClientModeError('CONNECTION_CLOSED', 'Local authorization changed while enabling the Host.')
+      }
+    }
+    assertCurrent()
+    await host.authorizeHostAsOwned(credentials.accessToken, credentials.account, {
+      assertCurrent: async () => {
+        await this.server.requireCurrentAuthorization(credentials)
+        assertCurrent()
+      },
+      refresh: async () => {
+        assertCurrent()
+        const next = await this.server.refreshCredentials(credentials.accessToken)
+        assertCurrent()
+        if (next.account !== credentials.account || next.deviceId !== credentials.deviceId) {
+          throw new ClientModeError('CONNECTION_CLOSED', 'The authorizing Client changed.')
+        }
+        credentials = next
+        return next.accessToken
+      },
+    })
+  }
+
+  async setMode(mode: HarnessMode, targetDeviceId?: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    if (mode === 'local') {
+      await this.leaveRemote()
+      this.logger.info('Harness target switched', { mode: 'local' })
+      return this.status()
+    }
+    if (targetDeviceId === undefined || targetDeviceId.length === 0) {
+      throw new ClientModeError('INVALID_MESSAGE', 'A targetDeviceId is required for remote mode.')
+    }
+    signal = this.beginSelection(signal)
+    const lifetime = this.remoteLifetime.signal
+    const { remote: next, release } = await this.acquireForegroundRemote(targetDeviceId, signal)
+    let committed = false
+    try {
+      try {
+        this.assertRemoteCompatible(next)
+      } catch (error) {
+        this.connection.clearConnectionProgress(next.progressRunId)
+        throw error
+      }
+      const previous = this.connected
+      await this.closePreview()
+      if (signal.aborted || lifetime.aborted || this.closed) {
+        throw new ClientModeError('CANCELLED', 'The Remote connection request was superseded or closed.')
+      }
+      this.pinUiRemote(next)
+      committed = true
+      this.connected = next
+      this.attentionFollow.sync(next)
+      this.connection.clearConnectionProgress(next.progressRunId)
+      this.pendingWorkspaceSelection = undefined
+      await this.closeCodexVirtual()
+      this.assertRemoteCurrent(next, signal)
+      await this.closeCursorVirtual()
+      this.assertRemoteCurrent(next, signal)
+      this.selectRemoteTarget(next)
+      await this.codexStreamBridge.closeCodexStreams(previous?.client)
+      if (previous !== undefined && previous !== next) {
+        await this.unpinUiRemote(previous, true).catch(() => undefined)
+      }
+      this.logger.info('Harness target switched', { mode: 'remote', targetDeviceId: shortId(next.target.deviceId) })
+      return this.status()
+    } finally {
+      release(!committed)
+    }
+  }
+
+  async listRemoteDirectory(targetDeviceId: string, path?: string, signal?: AbortSignal): Promise<RemoteDirectoryListing> {
+    const remote = await this.ensureConnected(targetDeviceId, signal)
+    const value = await new RemoteTypertGateway(remote.client).invoke({
+      namespace: 'directoryPicker', method: 'list',
+      args: path === undefined ? {} : { path },
+      ...(signal === undefined ? {} : { signal }),
+    })
+    return value as RemoteDirectoryListing
+  }
+
+  async listRemoteWorkspaces(targetDeviceId: string, signal?: AbortSignal): Promise<RemoteWorkspaceView[]> {
+    const remote = await this.ensureConnected(targetDeviceId, signal)
+    return readRemoteWorkspaceBaseline(new RemoteTypertGateway(remote.client), signal)
+  }
+
+  async discoverToolWebServices(targetDeviceId: string, signal: AbortSignal): Promise<{ ports: number[] }> {
+    return this.withToolRemote(targetDeviceId, signal, async (remote, activeSignal) => {
+      if (!remote.features.dshWebService) return { ports: [] }
+      return dshWebServicePortsSchema.parse(await remote.client.rpc('loopback.call', { op: 'describe' }, activeSignal))
+    })
+  }
+
+  /** Read-only Agent discovery owns a temporary carrier, never the UI selection. */
+  async discoverToolWorkspaces(targetDeviceId: string, signal: AbortSignal): Promise<{
+    workspaces: Array<RemoteWorkspaceView & { backend: string }>
+    unavailable: Array<{ backend: string; code: string }>
+  }> {
+    return this.withToolRemote(targetDeviceId, signal, async (remote, activeSignal) => {
+      const workspaces: Array<RemoteWorkspaceView & { backend: string }> = []
+      const unavailable: Array<{ backend: string; code: string }> = []
+      const read = async (backend: string, query: () => Promise<RemoteWorkspaceView[]>) => {
+        activeSignal.throwIfAborted()
+        try {
+          for (const row of await query()) {
+            workspaces.push({ backend, workspaceId: row.workspaceId, path: row.path, title: row.title })
+          }
+        } catch {
+          activeSignal.throwIfAborted()
+          unavailable.push({ backend, code: 'BACKEND_UNAVAILABLE' })
+        }
+      }
+      if (remote.features.remoteGateway) {
+        await read('harness', () => readRemoteWorkspaceBaseline(new RemoteTypertGateway(remote.client), activeSignal))
+      }
+      if (remote.features.codex) {
+        await read('codex', () => discoverCodexVirtualWorkspaces(new CodexRemoteClient(remote.client), activeSignal))
+      }
+      const knownAcpBackends = new Set<string>(['cursor', 'antigravity', 'pi', 'opencode', 'claude', 'hermes', 'kimi'])
+      for (const wt of remote.features.workspaceTypes ?? []) {
+        if (wt.id !== 'codex' && wt.id !== 'harness' && wt.available) knownAcpBackends.add(wt.id)
+      }
+      for (const backend of knownAcpBackends) {
+        if (!hasAcpFeature(remote.features, backend)) continue
+        // Use the existing ACP catalog RPC directly: optional UI discovery swallows
+        // backend errors, whereas a tool must distinguish unavailable from empty.
+        await read(backend, async () => {
+          const rows = await new AgentAcpClient(remote.client).call('dsh/workspaceList', { backend }, activeSignal)
+          if (!Array.isArray(rows)) throw new ClientModeError('INVALID_MESSAGE', 'Invalid workspace catalog.')
+          return rows.map(row => {
+            if (typeof row?.path !== 'string' || !row.path.trim()
+              || (row.title !== undefined && typeof row.title !== 'string')) {
+              throw new ClientModeError('INVALID_MESSAGE', 'Invalid workspace catalog row.')
+            }
+            return { workspaceId: acpCwdWorkspaceId(row.path, backend), path: row.path, title: row.title ?? remoteWorkspaceTitle(row.path) }
+          })
+        })
+      }
+      return { workspaces, unavailable }
+    })
+  }
+
+  private async withToolRemote<T>(
+    targetDeviceId: string,
+    signal: AbortSignal,
+    query: (remote: ConnectedRemote, signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    this.assertHostAuthorizationForDeviceDiscovery()
+    if (this.closed) throw new ClientModeError('CANCELLED', 'The Remote runtime is closed.')
+    const activeSignal = AbortSignal.any([signal, this.sessionLifetime.signal])
+    // Preserve compatibility with tests that inject `state.connected` directly
+    // without going through the connection pool.
+    const injected = this.connected
+    if (injected?.target.deviceId === targetDeviceId && !this.remoteLeases.has(injected)) {
+      this.assertRemoteCurrent(injected, activeSignal)
+      const result = await query(injected, activeSignal)
+      this.assertRemoteCurrent(injected, activeSignal)
+      this.assertHostAuthorizationForDeviceDiscovery()
+      return result
+    }
+    const remote = await this.acquirePeerRemote(targetDeviceId, activeSignal, { foreground: false, leaseKind: 'tool' })
+    try {
+      activeSignal.throwIfAborted()
+      const result = await query(remote, activeSignal)
+      activeSignal.throwIfAborted()
+      this.assertHostAuthorizationForDeviceDiscovery()
+      return result
+    } finally {
+      this.releaseToolLease(remote)
+    }
+  }
+
+  async openRemoteWorkspace(targetDeviceId: string, path: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    if (path.trim() === '') throw new ClientModeError('INVALID_MESSAGE', 'A remote working directory is required.')
+    const remote = await this.ensureConnected(targetDeviceId, signal)
+    this.assertRemoteCompatible(remote)
+    const workspace = await new RemoteTypertGateway(remote.client).invoke({
+      namespace: 'workspace', method: 'create',
+      args: { request: { path } },
+      ...(signal === undefined ? {} : { signal }),
+    }) as { workspace: unknown; created: boolean }
+    this.assertRemoteCurrent(remote, signal)
+    await this.closeCodexVirtual()
+    this.assertRemoteCurrent(remote, signal)
+    await this.closeCursorVirtual()
+    this.assertRemoteCurrent(remote, signal)
+    this.selectRemoteTarget(remote)
+    const workspaceId = workspaceRecordId(workspace.workspace)
+    this.pendingWorkspaceSelection = { targetDeviceId: remote.target.deviceId, workspaceId }
+    this.logger.info('Remote workspace opened', { targetDeviceId: shortId(remote.target.deviceId) })
+    return { ...this.status(), workspace }
+  }
+
+  async listCodexWorkspaces(targetDeviceId: string, signal?: AbortSignal): Promise<CodexVirtualWorkspaceView[]> {
+    const remote = await this.ensureConnected(targetDeviceId, signal)
+    await this.refreshRemoteFeatures(remote)
+    if (!remote.features.codex) {
+      throw new ClientModeError('FEATURE_NOT_SUPPORTED', 'The selected Host does not provide CodeX workspaces.')
+    }
+    return discoverCodexVirtualWorkspaces(new CodexRemoteClient(remote.client), signal)
+  }
+
+  async openCodexWorkspace(
+    targetDeviceId: string,
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const generation = ++this.codexOpenGeneration
+    const remote = await this.ensureConnected(targetDeviceId, signal, () => this.codexOpenGeneration === generation)
+    const assertCurrent = (): void => {
+      signal?.throwIfAborted()
+      if (this.closed || this.connected !== remote || this.codexOpenGeneration !== generation) {
+        throw new ClientModeError('CANCELLED', 'The CodeX workspace selection was superseded or disconnected.')
+      }
+    }
+    assertCurrent()
+    await this.refreshRemoteFeatures(remote)
+    assertCurrent()
+    if (!remote.features.codex) {
+      throw new ClientModeError('FEATURE_NOT_SUPPORTED', 'The selected Host does not provide CodeX workspaces.')
+    }
+    this.assertLocalHarnessCarrierAvailable()
+    const virtual = CodexVirtualHarness.remote(remote.client, {
+      deviceId: remote.target.deviceId,
+      name: remote.target.name,
+    }, harnessSessionGeneration(this.host?.localHarnessVersion?.()), this.remoteTypertGateway(remote), this.codexHistoryCache(remote.target.deviceId))
+    try {
+      let workspace: CodexVirtualWorkspaceView
+      try {
+        workspace = await virtual.selectWorkspace(workspaceId, signal)
+      } catch {
+        assertCurrent()
+        throw new ClientModeError('WORKSPACE_NOT_FOUND', 'The selected CodeX workspace is no longer available.')
+      }
+      assertCurrent()
+      await this.closeCodexVirtual(false)
+      assertCurrent()
+      await this.closeCursorVirtual()
+      assertCurrent()
+      const selectionKey = JSON.stringify([remote.target.deviceId, workspaceId])
+      const preferredSessionId = await virtual.preferredSessionId(signal, this.codexOpenedSessions.get(selectionKey))
+      assertCurrent()
+      this.codexVirtual = virtual
+      this.codexVirtualSelection = { targetDeviceId: remote.target.deviceId, workspaceId }
+      this.selectCodexTarget(virtual, remote)
+      this.pendingWorkspaceSelection = {
+        targetDeviceId: remote.target.deviceId,
+        workspaceId,
+        backend: 'codex',
+        ...(preferredSessionId === undefined ? {} : { sessionId: preferredSessionId }),
+      }
+      this.logger.info('CodeX virtual workspace opened', { targetDeviceId: shortId(remote.target.deviceId) })
+      return { ...this.status(), workspace }
+    } catch (error) {
+      await virtual.close()
+      throw error
+    }
+  }
+
+  async createCodexWorkspace(
+    targetDeviceId: string,
+    path: string,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const trimmedPath = path.trim()
+    if (trimmedPath === '') throw new ClientModeError('INVALID_MESSAGE', 'A CodeX project directory is required.')
+    const remote = await this.ensureConnected(targetDeviceId, signal)
+    await this.refreshRemoteFeatures(remote)
+    if (!remote.features.codex) {
+      throw new ClientModeError('FEATURE_NOT_SUPPORTED', 'The selected Host does not provide CodeX workspaces.')
+    }
+    this.assertLocalHarnessCarrierAvailable()
+    const result = record(await new CodexRemoteClient(remote.client).request('project/create', {
+      name: remoteWorkspaceTitle(trimmedPath),
+      roots: [{ path: trimmedPath }],
+      idempotencyKey: uuidV7(),
+    }, signal))
+    const project = record(result.project)
+    this.assertRemoteCurrent(remote, signal)
+    if (typeof project.id !== 'string' || project.id.length === 0) {
+      throw new ClientModeError('INVALID_MESSAGE', 'The Host returned an invalid CodeX project.')
+    }
+    return this.openCodexWorkspace(targetDeviceId, codexProjectWorkspaceId(project.id), signal)
+  }
+
+  async listCursorWorkspaces(targetDeviceId: string, signal?: AbortSignal, backend = 'cursor'): Promise<AcpVirtualWorkspaceView[]> {
+    const remote = await this.ensureConnected(targetDeviceId, signal)
+    await this.refreshRemoteFeatures(remote)
+    if (!hasAcpFeature(remote.features, backend)) {
+      throw new ClientModeError('FEATURE_NOT_SUPPORTED', `The selected Host does not provide ${backend} workspaces.`)
+    }
+    if (this.cursorVirtual !== undefined && this.connected?.target.deviceId === targetDeviceId && this.acpVirtualBackend === backend) {
+      return this.cursorVirtual.workspaces()
+    }
+    const acpClient = new AgentAcpClient(remote.client)
+    const workspaces = await discoverAcpVirtualWorkspaces(acpClient, backend, signal)
+    return workspaces
+  }
+
+  async openCursorWorkspace(
+    targetDeviceId: string,
+    workspaceId: string,
+    signal?: AbortSignal,
+    backend = 'cursor',
+  ): Promise<Record<string, unknown>> {
+    const remote = await this.ensureConnected(targetDeviceId, signal)
+    await this.refreshRemoteFeatures(remote)
+    if (!hasAcpFeature(remote.features, backend)) {
+      throw new ClientModeError('FEATURE_NOT_SUPPORTED', `The selected Host does not provide ${backend} workspaces.`)
+    }
+    this.assertLocalHarnessCarrierAvailable()
+    const virtual = AcpVirtualHarness.remote(
+      remote.client,
+      {
+        deviceId: remote.target.deviceId,
+        name: remote.target.name,
+      },
+      backend,
+      remoteAcpCapabilities(remote.features),
+      this.remoteTypertGateway(remote),
+      this.acpHistoryCache(remote.target.deviceId, backend),
+    )
+    let workspace: AcpVirtualWorkspaceView
+    try {
+      try {
+        workspace = await virtual.selectWorkspace(workspaceId)
+      } catch {
+        this.assertRemoteCurrent(remote, signal)
+        throw new ClientModeError('WORKSPACE_NOT_FOUND', `The selected ${backend} workspace is no longer available.`)
+      }
+      this.assertRemoteCurrent(remote, signal)
+      await this.closeCodexVirtual()
+      this.assertRemoteCurrent(remote, signal)
+      await this.closeCursorVirtual()
+      this.assertRemoteCurrent(remote, signal)
+      const selectionKey = JSON.stringify([remote.target.deviceId, backend, workspace.workspaceId])
+      const rememberedSessionId = this.acpOpenedSessions.get(selectionKey)
+      const preferredSessionId = rememberedSessionId === undefined
+        ? await virtual.preferredSessionId()
+        : await virtual.preferredSessionId(rememberedSessionId)
+      this.assertRemoteCurrent(remote, signal)
+      this.cursorVirtual = virtual
+      this.cursorVirtualSelection = { targetDeviceId: remote.target.deviceId, workspaceId: workspace.workspaceId, backend }
+      this.acpVirtualBackend = backend
+      this.selectCursorTarget(virtual, remote)
+      this.pendingWorkspaceSelection = {
+        targetDeviceId: remote.target.deviceId,
+        workspaceId: workspace.workspaceId,
+        backend,
+        ...(preferredSessionId === undefined ? {} : { sessionId: preferredSessionId }),
+      }
+    } catch (error) {
+      await virtual.close()
+      throw error
+    }
+    this.logger.info(`${backend} virtual workspace opened`, { targetDeviceId: shortId(remote.target.deviceId) })
+    return { ...this.status(), workspace }
+  }
+
+  async createCursorWorkspace(
+    targetDeviceId: string,
+    path: string,
+    signal?: AbortSignal,
+    backend = 'cursor',
+  ): Promise<Record<string, unknown>> {
+    const trimmedPath = path.trim()
+    if (trimmedPath === '') throw new ClientModeError('INVALID_MESSAGE', `A ${backend} project directory is required.`)
+    const remote = await this.ensureConnected(targetDeviceId, signal)
+    await this.refreshRemoteFeatures(remote)
+    if (!hasAcpFeature(remote.features, backend)) {
+      throw new ClientModeError('FEATURE_NOT_SUPPORTED', `The selected Host does not provide ${backend} workspaces.`)
+    }
+    this.assertLocalHarnessCarrierAvailable()
+    const virtual = AcpVirtualHarness.remote(
+      remote.client,
+      {
+        deviceId: remote.target.deviceId,
+        name: remote.target.name,
+      },
+      backend,
+      remoteAcpCapabilities(remote.features),
+      this.remoteTypertGateway(remote),
+      this.acpHistoryCache(remote.target.deviceId, backend),
+    )
+    try {
+      const workspace = await virtual.selectOrCreateWorkspace(trimmedPath)
+      this.assertRemoteCurrent(remote, signal)
+      await this.closeCodexVirtual()
+      this.assertRemoteCurrent(remote, signal)
+      await this.closeCursorVirtual()
+      this.assertRemoteCurrent(remote, signal)
+      this.cursorVirtual = virtual
+      this.cursorVirtualSelection = { targetDeviceId: remote.target.deviceId, workspaceId: workspace.workspaceId, backend }
+      this.acpVirtualBackend = backend
+      this.selectCursorTarget(virtual, remote)
+      this.pendingWorkspaceSelection = {
+        targetDeviceId: remote.target.deviceId,
+        workspaceId: workspace.workspaceId,
+        backend,
+      }
+      this.logger.info(`${backend} virtual workspace created`, { targetDeviceId: shortId(remote.target.deviceId) })
+      return { ...this.status(), workspace }
+    } catch (error) {
+      await virtual.close()
+      throw error
+    }
+  }
+
+  private async ackAttentionUnread(payload: unknown): Promise<{ ok: true }> {
+    const parsed = attentionAckUnreadRequestSchema.safeParse(payload)
+    if (!parsed.success) throw new ClientModeError('INVALID_MESSAGE', 'Attention unread acknowledgement is invalid.')
+    return this.attentionFollow.ackUnread(parsed.data.itemIds)
+  }
+
+  private consumeWorkspaceSelection(selection: RemoteWorkspaceSelection): Record<string, unknown> {
+    const pending = this.pendingWorkspaceSelection
+    if (pending?.targetDeviceId === selection.targetDeviceId
+      && pending.workspaceId === selection.workspaceId
+      && (pending.backend ?? 'harness') === (selection.backend ?? 'harness')) {
+      this.pendingWorkspaceSelection = undefined
+    }
+    return this.status()
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return
+    this.closed = true
+    this.started = false
+    this.sessionTools.invalidate()
+    this.abortSessionLifetime()
+    this.server.close?.()
+    try {
+      await Promise.allSettled([this.leaveRemote(), this.closeAllPooledConnections()])
+    } finally {
+      this.clearHistoryCaches()
+      this.gatewaySwitch.restore()
+    }
+  }
+
+  private async leaveRemote(): Promise<void> {
+    this.clientAuthRequired = false
+    this.beginSelection()
+    this.remoteLifetime.abort(new ClientModeError('CANCELLED', 'The Remote connection was closed.'))
+    this.remoteLifetime = new AbortController()
+    const previous = this.connected
+    this.connected = undefined
+    this.attentionFollow.stop()
+    this.connectionProgress = undefined
+    this.pendingWorkspaceSelection = undefined
+    this.gatewaySwitch.selectLocal()
+    // Detach authority synchronously. Closing the carrier also releases pending
+    // stream RPCs; one failed stream/preview must never skip carrier cleanup.
+    // Release only the UI lease on `previous`: if background tool leases are
+    // active, keep the pooled connection open until those leases finish.
+    const results = await Promise.allSettled([
+      this.closeCodexVirtual(),
+      this.closeCursorVirtual(),
+      this.closePreview(),
+      this.codexStreamBridge.closeCodexStreams(previous?.client),
+      previous === undefined ? undefined : this.unpinUiRemote(previous, true),
+    ])
+    const failure = results.find(result => result.status === 'rejected')
+    if (failure?.status === 'rejected') throw failure.reason
+  }
+
+  private async pluginRoute(route: string, body: unknown, signal: AbortSignal): Promise<PluginRouteCallResult> {
+    const remote = this.connected
+    if (remote === undefined || this.status().mode !== 'remote') {
+      throw new ClientModeError('REMOTE_NOT_CONNECTED', 'No Remote Host is selected.', true)
+    }
+    if (route === 'api/session/uploadFileBinary' && this.codexVirtual !== undefined) {
+      const virtual = this.codexVirtual
+      const request = record(body)
+      const payload = record(request.payload)
+      const session = parseCodexSessionId(payload.sessionId)
+      const data = typeof payload.data === 'string' ? payload.data : undefined
+      const mode = remote.client.getStats().mode
+      const limit = workspaceUploadMaxBytes(mode, remote.features.memberRelayUpload)
+      if (session === undefined || data === undefined
+        || (request.endpoint !== 'file' && request.endpoint !== 'image')) {
+        throw new ClientModeError('INVALID_MESSAGE', 'The CodeX upload is invalid.')
+      }
+      const checkSize = (oversized: boolean) => {
+        if (!oversized) return
+        const size = limit === 1024 ** 3 ? '1 GiB' : `${limit / 1024 ** 2} MiB`
+        const tiers = mode === 'Relay' || mode === 'TURN'
+          ? ' Relay and TURN allow 20 MiB per file, or 100 MiB on connections with member upload support.' : ''
+        throw new UploadSizeError(limit, mode === 'Relay' || mode === 'TURN', `The file exceeds the current upload limit of ${size}.${tiers}`)
+      }
+      checkSize(data.length > Math.ceil(limit / 3) * 4)
+      const assertCurrent = () => {
+        this.assertRemoteCurrent(remote, signal)
+        if (this.codexVirtual !== virtual) throw new ClientModeError('REMOTE_NOT_CONNECTED', 'The selected CodeX workspace changed.')
+      }
+      assertCurrent()
+      await virtual.assertDesktopUploadSession(session.sessionId, signal)
+      assertCurrent()
+      const bytes = Buffer.from(data, 'base64')
+      checkSize(bytes.length > limit)
+      if (bytes.toString('base64') !== data) {
+        throw new ClientModeError('INVALID_MESSAGE', 'The CodeX upload is invalid.')
+      }
+      const name = typeof payload.name === 'string' && payload.name.length > 0 ? payload.name : 'attachment'
+      const receiptId = uuidV7()
+      if (request.endpoint === 'image') {
+        const mediaType = payload.mediaType
+        if (typeof mediaType !== 'string' || !['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(mediaType)
+          || bytes.length === 0 || bytes.length > 20 * 1024 * 1024) {
+          throw new ClientModeError('INVALID_MESSAGE', 'The CodeX image is unsupported or exceeds the image limit.')
+        }
+        virtual.registerDesktopUpload(session.sessionId, receiptId, { type: 'image', mediaType, data })
+        return { status: 200, json: { ok: true, value: { receiptId, file: { attachmentId: receiptId, name, bytes: bytes.length } } } }
+      }
+      const uploaded = await uploadRemoteBuffer(remote.client, session.sessionId, name, bytes, signal, assertCurrent, remote.features)
+      assertCurrent()
+      virtual.registerDesktopUpload(session.sessionId, receiptId, {
+        type: 'text', text: `\nAttached workspace file: ${JSON.stringify(uploaded.path)}\n`,
+      })
+      return { status: 200, json: { ok: true, value: {
+        receiptId, file: { attachmentId: receiptId, name: uploaded.name, bytes: uploaded.bytes },
+      } } }
+    }
+    if (!remote.features.pluginRoute) {
+      throw new ClientModeError('FEATURE_NOT_SUPPORTED', 'The connected Host cannot forward plugin routes.')
+    }
+    if (route === 'api/session/uploadFileBinary') {
+      const result = await this.remoteTypertGateway(remote).dispatch('remoteUploads/upload', { args: body }, signal)
+      if (!result.ok) throw new ClientModeError(result.error.code, result.error.message)
+      return result.value as PluginRouteCallResult
+    }
+    return remote.client.rpc('plugin.route.call', { route, body }, signal)
+  }
+
+  private activeRemote(): ConnectedRemote | undefined {
+    return this.connected
+  }
+
+  private selectRemoteTarget(remote: ConnectedRemote): void {
+    this.assertRemoteCompatible(remote)
+    this.clientAuthRequired = false
+    const target = { deviceId: remote.target.deviceId, name: remote.target.name }
+    const gateway = this.remoteTypertGateway(remote)
+    const selected = {
+      invoke: async (request: Parameters<typeof gateway.invoke>[0]) => {
+        if (`${request.namespace}/${request.method}` !== 'session/prompt') return gateway.invoke(request)
+        const payload = await uploadLocalMentions({ args: request.args }, gateway, request.signal ?? new AbortController().signal)
+        return gateway.invoke({ ...request, args: (payload as { args: typeof request.args }).args })
+      },
+      dispatch: async (endpoint: string, payload: unknown, signal: AbortSignal) => gateway.dispatch(endpoint,
+        endpoint === 'session/prompt' ? await uploadLocalMentions(payload, gateway, signal) : payload, signal),
+      open: (endpoint: string, payload: unknown, signal: AbortSignal) => gateway.open(endpoint, payload, signal),
+    }
+    this.gatewaySwitch.selectRemote(selected, undefined, target)
+    this.recoverable = remote
+  }
+
+  private remoteTypertGateway(remote: ConnectedRemote): RemoteTypertGateway {
+    const localSessionGeneration = harnessSessionGeneration(this.host?.localHarnessVersion?.())
+    return new RemoteTypertGateway(
+      remote.client,
+      localSessionGeneration === 'v3' && remote.features.sessionFormat !== 3 ? 'legacy-to-v3' : undefined,
+      remote.harnessVersion,
+      true,
+      this.remoteHistoryCache(remote.target.deviceId),
+    )
+  }
+
+  private remoteHistoryCache(deviceId: string): RemoteSessionHistoryCache {
+    let cache = this.remoteHistoryCaches.get(deviceId)
+    if (cache === undefined) {
+      cache = new RemoteSessionHistoryCache()
+    } else {
+      this.remoteHistoryCaches.delete(deviceId)
+    }
+    this.remoteHistoryCaches.set(deviceId, cache)
+    while (this.remoteHistoryCaches.size > 16) {
+      const oldest = this.remoteHistoryCaches.keys().next().value
+      if (oldest === undefined) break
+      this.remoteHistoryCaches.get(oldest)?.clear()
+      this.remoteHistoryCaches.delete(oldest)
+    }
+    return cache
+  }
+
+  private codexHistoryCache(deviceId: string): CodexSessionHistoryCache {
+    let cache = this.codexHistoryCaches.get(deviceId)
+    if (cache === undefined) {
+      cache = new CodexSessionHistoryCache()
+    } else {
+      this.codexHistoryCaches.delete(deviceId)
+    }
+    this.codexHistoryCaches.set(deviceId, cache)
+    while (this.codexHistoryCaches.size > 16) {
+      const oldest = this.codexHistoryCaches.keys().next().value
+      if (oldest === undefined) break
+      this.codexHistoryCaches.get(oldest)?.clear()
+      this.codexHistoryCaches.delete(oldest)
+    }
+    return cache
+  }
+
+  private acpHistoryCache(deviceId: string, backend: string): AcpSessionHistoryCache {
+    const key = `${deviceId}:${backend}`
+    let cache = this.acpHistoryCaches.get(key)
+    if (cache === undefined) {
+      cache = new AcpSessionHistoryCache()
+    } else {
+      this.acpHistoryCaches.delete(key)
+    }
+    this.acpHistoryCaches.set(key, cache)
+    while (this.acpHistoryCaches.size > 32) {
+      const oldest = this.acpHistoryCaches.keys().next().value
+      if (oldest === undefined) break
+      this.acpHistoryCaches.get(oldest)?.clear()
+      this.acpHistoryCaches.delete(oldest)
+    }
+    return cache
+  }
+
+  private clearHistoryCaches(): void {
+    for (const cache of this.remoteHistoryCaches.values()) cache.clear()
+    for (const cache of this.codexHistoryCaches.values()) cache.clear()
+    for (const cache of this.acpHistoryCaches.values()) cache.clear()
+    this.remoteHistoryCaches.clear()
+    this.codexHistoryCaches.clear()
+    this.acpHistoryCaches.clear()
+  }
+
+  private selectCodexTarget(virtual: CodexVirtualHarness, remote: ConnectedRemote): void {
+    this.recoverable = undefined
+    const target = { deviceId: remote.target.deviceId, name: remote.target.name }
+    this.gatewaySwitch.selectRemote(virtual, undefined, target)
+  }
+
+  private async closeCodexVirtual(invalidatePending = true): Promise<void> {
+    if (invalidatePending) this.codexOpenGeneration += 1
+    const virtual = this.codexVirtual
+    const selection = this.codexVirtualSelection
+    this.codexVirtual = undefined
+    this.codexVirtualSelection = undefined
+    // Keep only navigation IDs in memory, scoped to the Host and Workspace.
+    // Capture before the first await: transport close clears `connected` first.
+    if (selection !== undefined && virtual !== undefined) {
+      for (const [workspaceId, sessionId] of virtual.openedSessions) {
+        const key = JSON.stringify([selection.targetDeviceId, workspaceId])
+        this.codexOpenedSessions.delete(key)
+        this.codexOpenedSessions.set(key, sessionId)
+        if (this.codexOpenedSessions.size > 64) {
+          this.codexOpenedSessions.delete(this.codexOpenedSessions.keys().next().value!)
+        }
+      }
+    }
+    await virtual?.close()
+  }
+
+  private async closeCursorVirtual(): Promise<void> {
+    const virtual = this.cursorVirtual
+    const selection = this.cursorVirtualSelection
+    this.cursorVirtual = undefined
+    this.cursorVirtualSelection = undefined
+    if (selection !== undefined && virtual !== undefined && virtual.openedSessions !== undefined) {
+      for (const [workspaceId, sessionId] of virtual.openedSessions) {
+        const key = JSON.stringify([selection.targetDeviceId, selection.backend, workspaceId])
+        this.acpOpenedSessions.delete(key)
+        this.acpOpenedSessions.set(key, sessionId)
+        if (this.acpOpenedSessions.size > 64) {
+          this.acpOpenedSessions.delete(this.acpOpenedSessions.keys().next().value!)
+        }
+      }
+    }
+    await virtual?.close()
+  }
+
+  private selectCursorTarget(virtual: AcpVirtualHarness, remote: ConnectedRemote): void {
+    this.recoverable = undefined
+    const target = { deviceId: remote.target.deviceId, name: remote.target.name }
+    this.gatewaySwitch.selectRemote(virtual, undefined, target)
+  }
+
+  private assertRemoteCompatible(remote: ConnectedRemote): void {
+    const localRemoteGateway = this.gatewaySwitch.supportsCarrier()
+    const localSessionGeneration = harnessSessionGeneration(this.host?.localHarnessVersion?.())
+    if (localRemoteGateway && remote.features.remoteGateway) {
+      if (localSessionGeneration === 'v3' || remote.features.sessionFormat !== 3) return
+      throw new ClientModeError(
+        'HARNESS_VERSION_INCOMPATIBLE',
+        'The selected Host uses Harness Session V3, but this Client uses the legacy Typert Remote session format.',
+      )
+    }
+    throw new ClientModeError(
+      'HARNESS_VERSION_INCOMPATIBLE',
+      'Both this Client and the selected Host must provide a compatible Harness Typert Remote Gateway transport.',
+    )
+  }
+
+  private assertLocalHarnessCarrierAvailable(): void {
+    if (this.gatewaySwitch.supportsCarrier()) return
+    throw new ClientModeError(
+      'HARNESS_VERSION_INCOMPATIBLE',
+      'This Client does not provide a compatible Harness carrier for the selected remote workspace.',
+    )
+  }
+
+  private async refreshRemoteFeatures(remote: ConnectedRemote): Promise<RemoteHostFeatures> {
+    const key = remote.client as unknown as object
+    let pending = this.featureProbePromises.get(key)
+    if (pending === undefined) {
+      pending = probeRemoteHostFeatures(remote.client, remote.clientVersion)
+      this.featureProbePromises.set(key, pending)
+      void pending.finally(() => {
+        if (this.featureProbePromises.get(key) === pending) this.featureProbePromises.delete(key)
+      }).catch(() => undefined)
+    }
+    const features = await pending
+    remote.features = features
+    return features
+  }
+
+  private async ensureConnected(
+    targetDeviceId: string,
+    signal?: AbortSignal,
+    isCurrent?: () => boolean,
+  ): Promise<ConnectedRemote> {
+    const lifetime = this.remoteLifetime.signal
+    if (this.connected?.target.deviceId === targetDeviceId) return this.connected
+    signal = this.beginSelection(signal)
+    const { remote: next, release } = await this.acquireForegroundRemote(targetDeviceId, signal)
+    let committed = false
+    const assertCurrent = (): void => {
+      signal?.throwIfAborted()
+      if (this.closed || lifetime.aborted || isCurrent?.() === false) {
+        throw new ClientModeError('CANCELLED', 'The Remote connection request was superseded or closed.')
+      }
+    }
+    try {
+      try {
+        // Reject a stale connection before it can detach a newer Host or restore
+        // authority after sign-out. Also fence the preview-close await below.
+        assertCurrent()
+        await this.closePreview()
+        assertCurrent()
+      } catch (error) {
+        this.connection.clearConnectionProgress(next.progressRunId)
+        throw error
+      }
+      const previous = this.connected
+      this.pinUiRemote(next)
+      committed = true
+      this.connected = next
+      this.attentionFollow.sync(next)
+      this.connection.clearConnectionProgress(next.progressRunId)
+      if (previous !== undefined && previous !== next) {
+        await this.unpinUiRemote(previous, true).catch(() => undefined)
+      }
+      return next
+    } finally {
+      release(!committed)
+    }
+  }
+
+  private assertRemoteCurrent(remote: ConnectedRemote, signal?: AbortSignal): void {
+    signal?.throwIfAborted()
+    if (this.closed || this.connected !== remote) {
+      throw new ClientModeError('CANCELLED', 'The Remote workspace request was superseded or closed.')
+    }
+  }
+
+  async syncIdentityIfStarted(options?: { reload?: boolean }): Promise<void> {
+    if (!this.started || this.closed || this.host?.hostStatus().pairingHostOnly) return
+    if (options?.reload) {
+      this.invalidateHostEnrollment()
+      this.server.resetCachedCredentials?.()
+      this.resetGatewayStates()
+      this.clientAuthRequired = false
+    }
+    await this.ensureIdentity(options)
+  }
+
+  async ensureIdentity(options?: { reload?: boolean }): Promise<HostIdentity> {
+    if (this.host?.hostStatus().pairingHostOnly) {
+      throw new ClientModeError('DEVICE_SCOPE_REQUIRED', 'This Host only accepts incoming Remote connections.')
+    }
+    if (!options?.reload && this.identityLoadFlight === undefined && this.identity !== undefined) return this.identity
+    if (!this.started || this.closed) {
+      throw new ClientModeError('IDENTITY_INVALID', 'The client identity is not ready.')
+    }
+    if (!options?.reload && this.identityLoadFlight !== undefined) return this.identityLoadFlight
+    const previous = this.identityLoadFlight
+    const flight = (async () => {
+      if (previous !== undefined) await previous.catch(() => undefined)
+      if (this.host?.hostStatus().pairingHostOnly) {
+        throw new ClientModeError('DEVICE_SCOPE_REQUIRED', 'This Host only accepts incoming Remote connections.')
+      }
+      if (!this.started || this.closed) {
+        throw new ClientModeError('IDENTITY_INVALID', 'The client identity is not ready.')
+      }
+      const identity = await this.identities.loadOrCreate(this.config.deviceName)
+      if (this.host?.hostStatus().pairingHostOnly) {
+        throw new ClientModeError('DEVICE_SCOPE_REQUIRED', 'This Host only accepts incoming Remote connections.')
+      }
+      if (!this.started || this.closed) {
+        throw new ClientModeError('IDENTITY_INVALID', 'The client identity is not ready.')
+      }
+      this.identity = identity
+      this.server.bindIdentity(identity)
+      return identity
+    })()
+    this.identityLoadFlight = flight
+    try {
+      return await flight
+    } finally {
+      if (this.identityLoadFlight === flight) this.identityLoadFlight = undefined
+    }
+  }
+
+  private requireIdentity(): HostIdentity {
+    if (this.host?.hostStatus().pairingHostOnly) throw new ClientModeError('DEVICE_SCOPE_REQUIRED', 'This Host only accepts incoming Remote connections.')
+    if (this.identity === undefined) throw new ClientModeError('IDENTITY_INVALID', 'The client identity is not ready.')
+    return this.identity
+  }
+
+  private beginSelection(signal?: AbortSignal): AbortSignal {
+    this.reconnect.cancel()
+    this.recoverable = undefined
+    this.selectionLifetime.abort(new ClientModeError('CANCELLED', 'The Remote connection request was superseded or closed.'))
+    this.selectionLifetime = new AbortController()
+    return AbortSignal.any([this.selectionLifetime.signal, this.remoteLifetime.signal, ...(signal === undefined ? [] : [signal])])
+  }
+
+  private handleRemoteClose(remote: ConnectedRemote, error?: Error): void {
+    if (this.connected !== remote) return
+    const recover = this.recoverable === remote
+    this.recoverable = undefined
+    this.connected = undefined
+    this.attentionFollow.stop()
+    if (this.connectionProgress?.targetDeviceId === remote.target.deviceId) {
+      this.connectionProgress = undefined
+    }
+    this.pendingWorkspaceSelection = undefined
+    this.gatewaySwitch.disconnectRemote()
+    const cleanup = Promise.allSettled([
+      this.closePreview(), this.closeCodexVirtual(), this.closeCursorVirtual(),
+      this.codexStreamBridge.closeCodexStreams(remote.client), remote.client.close(),
+    ])
+    this.logger.warn('remote Harness transport closed', { targetDeviceId: shortId(remote.target.deviceId) })
+    // CodeX/ACP have separate virtual workspace lifetimes; never replace them
+    // with Harness authority after a disconnect.
+    if (!this.closed && this.gatewaySwitch.status().mode === 'remote') this.noteClientAuthFailure(error)
+    if (!recover || this.closed) return
+    this.reconnect.start(async signal => {
+      await cleanup
+      signal.throwIfAborted()
+      const { remote: next, release } = await this.acquireForegroundRemote(remote.target.deviceId, signal)
+      let committed = false
+      try {
+        signal.throwIfAborted()
+        this.selectRemoteTarget(next)
+        this.pinUiRemote(next)
+        committed = true
+        this.connected = next
+        this.attentionFollow.sync(next)
+        this.connection.clearConnectionProgress(next.progressRunId)
+        this.recoveryGeneration += 1
+      } finally {
+        release(!committed)
+      }
+    }, error)
+  }
+
+  private getOrCreateSlot(targetDeviceId: string): PeerConnectionSlot {
+    let slot = this.peerSlots.get(targetDeviceId)
+    if (slot === undefined) {
+      slot = { targetDeviceId }
+      this.peerSlots.set(targetDeviceId, slot)
+    }
+    return slot
+  }
+
+  private getOrCreateGatewayState(gatewayBaseUrl: string): GatewayPoolState {
+    let state = this.gatewayStates.get(gatewayBaseUrl)
+    if (state === undefined) {
+      state = { legacyWaiters: new Set() }
+      this.gatewayStates.set(gatewayBaseUrl, state)
+    }
+    return state
+  }
+
+  private isRemoteAlive(remote: ConnectedRemote): boolean {
+    if (typeof remote.client.getStats === 'function') {
+      return remote.client.getStats().connected === true
+    }
+    return true
+  }
+
+  private clearSlotIdleTimer(slot: PeerConnectionSlot): void {
+    if (slot.idleTimer !== undefined) {
+      clearTimeout(slot.idleTimer)
+      slot.idleTimer = undefined
+    }
+  }
+
+  private armSlotIdleTimer(slot: PeerConnectionSlot, remote: ConnectedRemote): void {
+    this.clearSlotIdleTimer(slot)
+    if (this.closed || this.sessionLifetime.signal.aborted) {
+      void this.closePooledRemote(remote)
+      return
+    }
+    const timer = setTimeout(() => {
+      if (slot.idleTimer === timer) slot.idleTimer = undefined
+      if (slot.remote !== remote) return
+      const leases = this.remoteLeases.get(remote)
+      if (leases !== undefined && this.remoteLeaseHeld(leases)) return
+      if (slot.dial !== undefined && slot.dial.waiters.size > 0) return
+      void this.closePooledRemote(remote)
+    }, this.poolIdleTimeoutMs)
+    timer.unref?.()
+    slot.idleTimer = timer
+  }
+
+  private async acquireForegroundRemote(
+    targetDeviceId: string,
+    signal: AbortSignal,
+  ): Promise<{ remote: ConnectedRemote; release: (closeIfUnused: boolean) => void }> {
+    const remote = await this.connect(targetDeviceId, signal)
+    let released = false
+    return {
+      remote,
+      release: (closeIfUnused: boolean) => {
+        if (released) return
+        released = true
+        if (!this.remoteLeases.has(remote)) {
+          if (closeIfUnused) void remote.client.close().catch(() => undefined)
+          return
+        }
+        this.releaseToolLease(remote, closeIfUnused)
+      },
+    }
+  }
+
+  private async acquirePeerRemote(
+    targetDeviceId: string,
+    signal: AbortSignal,
+    options: { foreground: boolean; leaseKind: 'tool' | 'borrow' | 'none' },
+  ): Promise<ConnectedRemote> {
+    if (this.closed) throw new ClientModeError('CANCELLED', 'The Remote runtime is closed.')
+    signal.throwIfAborted()
+    if (this.identity === undefined) await this.ensureIdentity()
+    signal.throwIfAborted()
+    if (this.closed) throw new ClientModeError('CANCELLED', 'The Remote runtime is closed.')
+
+    while (true) {
+      signal.throwIfAborted()
+      if (this.closed) throw new ClientModeError('CANCELLED', 'The Remote runtime is closed.')
+      const slot = this.getOrCreateSlot(targetDeviceId)
+
+      if (slot.remote !== undefined) {
+        if (this.isRemoteAlive(slot.remote)) {
+          this.clearSlotIdleTimer(slot)
+          this.addRemoteLease(slot.remote, options.leaseKind)
+          return slot.remote
+        }
+        // Stale dead remote still sitting in slot; purge before dialing.
+        this.purgePooledRemote(slot.remote)
+      }
+
+      if (slot.dial !== undefined && slot.dial.aborted) {
+        await waitCancellable(slot.dial.settled, signal)
+        continue
+      }
+
+      if (slot.dial !== undefined) {
+        return this.joinDial(slot.dial, signal, options)
+      }
+
+      return this.startDial(slot, signal, options)
+    }
+  }
+
+  private joinDial(
+    dial: PeerDialAttempt,
+    signal: AbortSignal,
+    options: { foreground: boolean; leaseKind: 'tool' | 'borrow' | 'none' },
+  ): Promise<ConnectedRemote> {
+    if (signal.aborted) {
+      return Promise.reject(new ClientModeError('CANCELLED', 'The Remote connection request was superseded or closed.'))
+    }
+    if (options.foreground && !dial.foreground) {
+      dial.foreground = true
+      const runId = ++this.connectionProgressRun
+      dial.progressRunId = runId
+      if (dial.attachProgress !== undefined) {
+        dial.attachProgress(runId)
+      } else {
+        this.connectionProgress = { runId, targetDeviceId: dial.targetDeviceId, phase: 'checking-host' }
+      }
+      const slot = this.peerSlots.get(dial.targetDeviceId)
+      if (slot?.gatewayBaseUrl !== undefined) {
+        const gw = this.gatewayStates.get(slot.gatewayBaseUrl)
+        if (gw !== undefined) this.wakeLegacyWaiters(gw)
+      }
+    }
+    return new Promise<ConnectedRemote>((resolve, reject) => {
+      const waiter: PeerDialWaiter = {
+        foreground: options.foreground,
+        leaseKind: options.leaseKind,
+        resolve,
+        reject,
+        cleanup: () => signal.removeEventListener('abort', onAbort),
+      }
+      const onAbort = () => {
+        if (!dial.waiters.delete(waiter)) return
+        waiter.cleanup()
+        const hadForeground = dial.foreground
+        if (dial.waiters.size === 0) {
+          dial.aborted = true
+          dial.foreground = false
+          const runId = dial.progressRunId
+          dial.progressRunId = undefined
+          dial.attachProgress?.(undefined)
+          if (runId !== undefined) this.connection.clearConnectionProgress(runId)
+          dial.controller.abort(new ClientModeError('CANCELLED', 'The Remote connection request was superseded or closed.'))
+        } else if (waiter.foreground && ![...dial.waiters].some(item => item.foreground)) {
+          dial.foreground = false
+          const runId = dial.progressRunId
+          dial.progressRunId = undefined
+          dial.attachProgress?.(undefined)
+          if (runId !== undefined) this.connection.clearConnectionProgress(runId)
+        }
+        if (hadForeground && !dial.foreground) {
+          const slot = this.peerSlots.get(dial.targetDeviceId)
+          const gw = slot?.gatewayBaseUrl === undefined ? undefined : this.gatewayStates.get(slot.gatewayBaseUrl)
+          if (gw !== undefined) this.wakeLegacyWaiters(gw)
+        }
+        reject(new ClientModeError('CANCELLED', 'The Remote connection request was superseded or closed.'))
+      }
+      dial.waiters.add(waiter)
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
+  private startDial(
+    slot: PeerConnectionSlot,
+    signal: AbortSignal,
+    options: { foreground: boolean; leaseKind: 'tool' | 'borrow' | 'none' },
+  ): Promise<ConnectedRemote> {
+    const controller = new AbortController()
+    const onSessionAbort = () => {
+      dial.aborted = true
+      controller.abort(new ClientModeError('CANCELLED', 'The Remote session was closed.'))
+    }
+    this.sessionLifetime.signal.addEventListener('abort', onSessionAbort, { once: true })
+
+    const dial: PeerDialAttempt = {
+      targetDeviceId: slot.targetDeviceId,
+      controller,
+      waiters: new Set(),
+      foreground: options.foreground,
+      aborted: false,
+      settled: Promise.resolve(),
+    }
+    slot.dial = dial
+
+    const promise = this.joinDial(dial, signal, options)
+
+    dial.settled = (async () => {
+      try {
+        const remote = await this.connection.connect(
+          slot.targetDeviceId,
+          controller.signal,
+          options.foreground ? undefined : { background: true },
+        )
+        if (dial.aborted || controller.signal.aborted || this.closed || dial.waiters.size === 0) {
+          await remote.client.close().catch(() => undefined)
+          const gwUrl = remote.gatewayBaseUrl ?? slot.gatewayBaseUrl
+          if (gwUrl !== undefined) this.releaseLegacyGatewayOwner(gwUrl, slot.targetDeviceId)
+          const cancelled = new ClientModeError('CANCELLED', 'The Remote connection request was superseded or closed.')
+          for (const waiter of [...dial.waiters]) {
+            dial.waiters.delete(waiter)
+            waiter.cleanup()
+            waiter.reject(cancelled)
+          }
+          return
+        }
+        if (typeof remote.client.getStats === 'function' && !remote.client.getStats().connected) {
+          await remote.client.close().catch(() => undefined)
+          const gwUrl = remote.gatewayBaseUrl ?? slot.gatewayBaseUrl
+          if (gwUrl !== undefined) this.releaseLegacyGatewayOwner(gwUrl, slot.targetDeviceId)
+          const failed = new ClientModeError('TRANSPORT_CLOSED', 'The Remote connection closed before it became ready.', true)
+          for (const waiter of [...dial.waiters]) {
+            dial.waiters.delete(waiter)
+            waiter.cleanup()
+            waiter.reject(failed)
+          }
+          return
+        }
+        const leases: PeerLeases = { ui: false, tools: 0, borrow: 0 }
+        this.remoteLeases.set(remote, leases)
+        const previousSlotRemote = slot.remote
+        if (previousSlotRemote !== undefined && previousSlotRemote !== remote) {
+          this.clearSlotIdleTimer(slot)
+          const prevLeases = this.remoteLeases.get(previousSlotRemote)
+          if (prevLeases === undefined || !this.remoteLeaseHeld(prevLeases)) {
+            void this.closePooledRemote(previousSlotRemote)
+          }
+        }
+        slot.remote = remote
+        if (remote.gatewayBaseUrl !== undefined) slot.gatewayBaseUrl = remote.gatewayBaseUrl
+        if (typeof remote.client.onClose === 'function') {
+          remote.client.onClose(error => this.handlePoolRemoteClose(remote, error))
+        }
+        const activeWaiters = [...dial.waiters]
+        dial.waiters.clear()
+        for (const waiter of activeWaiters) {
+          waiter.cleanup()
+          this.addRemoteLeaseTo(leases, waiter.leaseKind)
+        }
+        for (const waiter of activeWaiters) {
+          waiter.resolve(remote)
+        }
+      } catch (error) {
+        if (!dial.aborted && !controller.signal.aborted && !this.connected
+          && this.gatewaySwitch.status().target?.deviceId === slot.targetDeviceId) {
+          this.noteClientAuthFailure(error)
+        }
+        const activeWaiters = [...dial.waiters]
+        dial.waiters.clear()
+        for (const waiter of activeWaiters) {
+          waiter.cleanup()
+          waiter.reject(error)
+        }
+      } finally {
+        this.sessionLifetime.signal.removeEventListener('abort', onSessionAbort)
+        if (slot.dial === dial) slot.dial = undefined
+        if (slot.remote === undefined && slot.dial === undefined && this.peerSlots.get(slot.targetDeviceId) === slot) {
+          this.peerSlots.delete(slot.targetDeviceId)
+        }
+      }
+    })()
+
+    return promise
+  }
+
+  private bindDialProgress(
+    targetDeviceId: string,
+    signal: AbortSignal | undefined,
+    attach: (runId: number | undefined) => void,
+    initialRunId?: number,
+  ): () => void {
+    const slot = this.peerSlots.get(targetDeviceId)
+    const dial = slot?.dial
+    if (dial === undefined || dial.controller.signal !== signal) return () => undefined
+    dial.attachProgress = attach
+    if (initialRunId !== undefined && dial.progressRunId === undefined) {
+      dial.progressRunId = initialRunId
+    }
+    if (!dial.foreground) {
+      if (initialRunId !== undefined || dial.progressRunId !== undefined) {
+        dial.progressRunId = undefined
+        attach(undefined)
+      }
+    } else if (dial.progressRunId !== undefined) {
+      attach(dial.progressRunId)
+    }
+    return () => {
+      if (dial.attachProgress === attach) dial.attachProgress = undefined
+    }
+  }
+
+  private pinUiRemote(remote: ConnectedRemote): void {
+    let leases = this.remoteLeases.get(remote)
+    if (leases === undefined) {
+      leases = { ui: true, tools: 0, borrow: 0 }
+      this.remoteLeases.set(remote, leases)
+    } else {
+      leases.ui = true
+    }
+    const slot = this.peerSlots.get(remote.target.deviceId)
+    if (slot?.remote === remote) this.clearSlotIdleTimer(slot)
+    const gatewayBaseUrl = remote.gatewayBaseUrl ?? slot?.gatewayBaseUrl
+    if (gatewayBaseUrl !== undefined) {
+      const gw = this.gatewayStates.get(gatewayBaseUrl)
+      if (gw !== undefined) this.wakeLegacyWaiters(gw)
+    }
+  }
+
+  private async unpinUiRemote(remote: ConnectedRemote, closeIfIdle: boolean): Promise<void> {
+    const leases = this.remoteLeases.get(remote)
+    if (leases === undefined) {
+      // Untracked/injected remote (e.g. direct unit-test injection).
+      await remote.client.close()
+      return
+    }
+    leases.ui = false
+    if (this.remoteLeaseHeld(leases)) return
+    const slot = this.peerSlots.get(remote.target.deviceId)
+    if (closeIfIdle || slot?.remote !== remote) {
+      await this.closePooledRemote(remote)
+      return
+    }
+    this.armSlotIdleTimer(slot, remote)
+  }
+
+  /** Whether these leases keep the connection open for any reason. */
+  private remoteLeaseHeld(leases: PeerLeases): boolean {
+    return leases.ui || leases.tools > 0 || leases.borrow > 0
+  }
+
+  /**
+   * Take the connection for one borrowed model stream.
+   *
+   * A borrow lease is held for the whole stream, so the pool must count it as
+   * ownership: the idle timer and every close decision go through
+   * `remoteLeaseHeld`, otherwise a reply would lose its connection mid-stream.
+   */
+  private acquireBorrowRemote(hostId: string, signal: AbortSignal): Promise<ConnectedRemote> {
+    return this.acquirePeerRemote(hostId, signal, { foreground: false, leaseKind: 'borrow' })
+  }
+
+  /** Release one borrowed-stream lease taken by `acquireBorrowRemote`. */
+  private releaseBorrowRemote(remote: ConnectedRemote): void {
+    this.releaseBorrowLease(remote)
+  }
+
+  /** Add one lease of the given kind to an existing counter. */
+  private addRemoteLeaseTo(leases: PeerLeases, kind: 'tool' | 'borrow' | 'none'): void {
+    if (kind === 'tool') leases.tools += 1
+    else if (kind === 'borrow') leases.borrow += 1
+  }
+
+  /** Take one lease on a live connection, creating its counters if needed. */
+  private addRemoteLease(remote: ConnectedRemote, kind: 'tool' | 'borrow' | 'none'): void {
+    if (kind === 'none') return
+    const leases = this.remoteLeases.get(remote) ?? { ui: false, tools: 0, borrow: 0 }
+    this.addRemoteLeaseTo(leases, kind)
+    this.remoteLeases.set(remote, leases)
+  }
+
+  private releaseToolLease(remote: ConnectedRemote, closeIfUnused = false): void {
+    const leases = this.remoteLeases.get(remote)
+    if (leases === undefined) return
+    leases.tools = Math.max(0, leases.tools - 1)
+    const slot = this.peerSlots.get(remote.target.deviceId)
+    const gatewayBaseUrl = remote.gatewayBaseUrl ?? slot?.gatewayBaseUrl
+    const gw = gatewayBaseUrl === undefined ? undefined : this.gatewayStates.get(gatewayBaseUrl)
+    if (leases.ui) {
+      // A foreground Host switch on a legacy gateway may be waiting for the
+      // previous UI Host's background tool leases to drain before closing it.
+      if (leases.tools === 0 && !this.borrowHeld(leases) && gw?.parallelConnections === false && gw.legacyWaiters.size > 0) {
+        this.wakeLegacyWaiters(gw)
+      }
+      return
+    }
+    if (this.remoteLeaseHeld(leases)) return
+    if (closeIfUnused || slot?.remote !== remote || this.closed || this.sessionLifetime.signal.aborted) {
+      void this.closePooledRemote(remote)
+      return
+    }
+    if (gw?.parallelConnections === false && gw.legacyWaiters.size > 0) {
+      void this.closePooledRemote(remote)
+      return
+    }
+    if (gatewayBaseUrl !== undefined) {
+      this.releaseLegacyGatewayOwner(gatewayBaseUrl, remote.target.deviceId)
+    }
+    this.armSlotIdleTimer(slot, remote)
+  }
+
+  /** Whether a borrowed stream still holds this connection. */
+  private borrowHeld(leases: PeerLeases): boolean {
+    return leases.borrow > 0
+  }
+
+  /**
+   * Release one borrowed-stream lease.
+   *
+   * A borrow lease is held for a whole model stream, so a released connection
+   * is closed when nothing else wants it — the same policy `releaseToolLease`
+   * applies to short-lived tool calls.
+   */
+  private releaseBorrowLease(remote: ConnectedRemote, closeIfUnused = false): void {
+    const leases = this.remoteLeases.get(remote)
+    if (leases === undefined) return
+    leases.borrow = Math.max(0, leases.borrow - 1)
+    const slot = this.peerSlots.get(remote.target.deviceId)
+    const gatewayBaseUrl = remote.gatewayBaseUrl ?? slot?.gatewayBaseUrl
+    const gw = gatewayBaseUrl === undefined ? undefined : this.gatewayStates.get(gatewayBaseUrl)
+    if (leases.ui) {
+      if (leases.tools === 0 && !this.borrowHeld(leases) && gw?.parallelConnections === false && gw.legacyWaiters.size > 0) {
+        this.wakeLegacyWaiters(gw)
+      }
+      return
+    }
+    if (this.remoteLeaseHeld(leases)) return
+    if (closeIfUnused || slot?.remote !== remote || this.closed || this.sessionLifetime.signal.aborted) {
+      void this.closePooledRemote(remote)
+      return
+    }
+    if (gw?.parallelConnections === false && gw.legacyWaiters.size > 0) {
+      void this.closePooledRemote(remote)
+      return
+    }
+    if (gatewayBaseUrl !== undefined) {
+      this.releaseLegacyGatewayOwner(gatewayBaseUrl, remote.target.deviceId)
+    }
+    this.armSlotIdleTimer(slot, remote)
+  }
+
+  private detachPooledRemote(remote: ConnectedRemote): string | undefined {
+    this.remoteLeases.delete(remote)
+    const slot = this.peerSlots.get(remote.target.deviceId)
+    const gatewayBaseUrl = remote.gatewayBaseUrl ?? slot?.gatewayBaseUrl
+    if (slot?.remote === remote) {
+      this.clearSlotIdleTimer(slot)
+      slot.remote = undefined
+      if (slot.dial === undefined && this.peerSlots.get(remote.target.deviceId) === slot) {
+        this.peerSlots.delete(remote.target.deviceId)
+      }
+    }
+    return gatewayBaseUrl
+  }
+
+  private purgePooledRemote(remote: ConnectedRemote): void {
+    const gatewayBaseUrl = this.detachPooledRemote(remote)
+    if (gatewayBaseUrl !== undefined) {
+      this.releaseLegacyGatewayOwner(gatewayBaseUrl, remote.target.deviceId)
+    }
+  }
+
+  private async closePooledRemote(remote: ConnectedRemote): Promise<void> {
+    const gatewayBaseUrl = this.detachPooledRemote(remote)
+    try {
+      await remote.client.close()
+    } finally {
+      if (gatewayBaseUrl !== undefined) {
+        this.releaseLegacyGatewayOwner(gatewayBaseUrl, remote.target.deviceId)
+      }
+    }
+  }
+
+  private handlePoolRemoteClose(remote: ConnectedRemote, error?: Error): void {
+    this.purgePooledRemote(remote)
+    this.handleRemoteClose(remote, error)
+  }
+
+  private abortSessionLifetime(): void {
+    this.sessionLifetime.abort(new ClientModeError('CANCELLED', 'The Remote session was closed.'))
+    if (!this.closed) this.sessionLifetime = new AbortController()
+    this.resetGatewayStates()
+  }
+
+  private resetGatewayStates(): void {
+    for (const state of this.gatewayStates.values()) {
+      state.resolveProbe?.()
+      for (const wake of state.legacyWaiters) wake()
+      state.legacyWaiters.clear()
+    }
+    this.gatewayStates.clear()
+  }
+
+  private async closeAllPooledConnections(): Promise<void> {
+    const remotes = new Set<ConnectedRemote>(this.remoteLeases.keys())
+    for (const slot of this.peerSlots.values()) {
+      this.clearSlotIdleTimer(slot)
+      if (slot.remote !== undefined) remotes.add(slot.remote)
+      if (slot.dial !== undefined) {
+        slot.dial.aborted = true
+        slot.dial.controller.abort(new ClientModeError('CANCELLED', 'The Remote session was closed.'))
+      }
+    }
+    this.peerSlots.clear()
+    this.remoteLeases.clear()
+    const results = await Promise.allSettled([...remotes].map(remote => remote.client.close()))
+    const failure = results.find(result => result.status === 'rejected')
+    if (failure?.status === 'rejected') throw failure.reason
+  }
+
+  private onGatewayParallelConnections(gatewayBaseUrl: string, supported: boolean): void {
+    const gw = this.getOrCreateGatewayState(gatewayBaseUrl)
+    gw.parallelConnections = supported
+    if (supported) gw.legacyActiveHostId = undefined
+    const resolveProbe = gw.resolveProbe
+    gw.probeFlight = undefined
+    gw.resolveProbe = undefined
+    resolveProbe?.()
+    this.wakeLegacyWaiters(gw)
+  }
+
+  private wakeLegacyWaiters(gw: GatewayPoolState): void {
+    for (const wake of [...gw.legacyWaiters]) {
+      gw.legacyWaiters.delete(wake)
+      wake()
+    }
+  }
+
+  private releaseLegacyGatewayOwner(gatewayBaseUrl: string, hostId: string): void {
+    const gw = this.gatewayStates.get(gatewayBaseUrl)
+    if (gw === undefined) return
+    if (gw.legacyActiveHostId === hostId) {
+      const slot = this.peerSlots.get(hostId)
+      const leases = slot?.remote === undefined ? undefined : this.remoteLeases.get(slot.remote)
+      const stillActive = slot?.remote !== undefined && leases !== undefined && this.remoteLeaseHeld(leases)
+      if (!stillActive) {
+        gw.legacyActiveHostId = undefined
+      }
+    }
+    this.wakeLegacyWaiters(gw)
+  }
+
+  private isHostUiPinnedOnGateway(gatewayBaseUrl: string, excludeHostId: string): boolean {
+    if (this.connected !== undefined && this.connected.target.deviceId !== excludeHostId) {
+      const slot = this.peerSlots.get(this.connected.target.deviceId)
+      const connGw = this.connected.gatewayBaseUrl ?? slot?.gatewayBaseUrl
+      if (connGw === gatewayBaseUrl) return true
+    }
+    for (const [remote, leases] of this.remoteLeases) {
+      if (!leases.ui || remote.target.deviceId === excludeHostId) continue
+      const slot = this.peerSlots.get(remote.target.deviceId)
+      const remoteGw = remote.gatewayBaseUrl ?? slot?.gatewayBaseUrl
+      if (remoteGw === gatewayBaseUrl) return true
+    }
+    for (const [hostId, slot] of this.peerSlots) {
+      if (hostId === excludeHostId || slot.gatewayBaseUrl !== gatewayBaseUrl) continue
+      if (slot.dial !== undefined && !slot.dial.aborted && slot.dial.foreground) return true
+    }
+    return false
+  }
+
+  private hasOtherActiveHostOnGateway(gatewayBaseUrl: string, excludeHostId: string): boolean {
+    for (const [hostId, slot] of this.peerSlots) {
+      if (hostId === excludeHostId || slot.gatewayBaseUrl !== gatewayBaseUrl) continue
+      if (slot.remote !== undefined) {
+        const leases = this.remoteLeases.get(slot.remote)
+        if (leases !== undefined && this.remoteLeaseHeld(leases)) return true
+      }
+    }
+    return false
+  }
+
+  private async closeIdleHostsOnGateway(gatewayBaseUrl: string, excludeHostId: string, includeUnleasedUi = false): Promise<void> {
+    const toClose: ConnectedRemote[] = []
+    for (const [hostId, slot] of this.peerSlots) {
+      if (hostId === excludeHostId || slot.gatewayBaseUrl !== gatewayBaseUrl) continue
+      if (slot.remote === undefined) continue
+      const leases = this.remoteLeases.get(slot.remote)
+      // A borrowed stream keeps its connection regardless of the UI lease: the
+      // reply is still streaming and closing it would abort the call.
+      if (leases === undefined || !this.remoteLeaseHeld(leases)
+        || (includeUnleasedUi && leases.tools === 0 && leases.borrow === 0)) {
+        toClose.push(slot.remote)
+      }
+    }
+    if (toClose.length > 0) {
+      await Promise.allSettled(toClose.map(remote => this.closePooledRemote(remote)))
+    }
+  }
+
+  private async beforeGatewayConnect(
+    gatewayBaseUrl: string,
+    targetDeviceId: string,
+    signal: AbortSignal | undefined,
+    options: { background?: boolean },
+  ): Promise<((succeeded: boolean) => void) | void> {
+    const slot = this.peerSlots.get(targetDeviceId)
+    if (slot !== undefined) slot.gatewayBaseUrl = gatewayBaseUrl
+
+    while (true) {
+      signal?.throwIfAborted()
+      if (this.closed) throw new ClientModeError('CANCELLED', 'The Remote runtime is closed.')
+      const gw = this.getOrCreateGatewayState(gatewayBaseUrl)
+
+      if (gw.parallelConnections === true) return undefined
+
+      if (gw.parallelConnections === undefined) {
+        if (gw.probeFlight !== undefined) {
+          await waitCancellable(gw.probeFlight, signal)
+          continue
+        }
+        let resolveProbe!: () => void
+        const probeFlight = new Promise<void>(resolve => { resolveProbe = resolve })
+        gw.probeFlight = probeFlight
+        gw.resolveProbe = resolveProbe
+        gw.legacyActiveHostId = targetDeviceId
+        return (succeeded: boolean) => {
+          if (gw.probeFlight === probeFlight) {
+            gw.probeFlight = undefined
+            gw.resolveProbe = undefined
+            resolveProbe()
+          }
+          if (!succeeded && gw.legacyActiveHostId === targetDeviceId) {
+            gw.legacyActiveHostId = undefined
+          }
+          this.wakeLegacyWaiters(gw)
+        }
+      }
+
+      // Confirmed legacy single-socket gateway (`parallelConnections === false`).
+      const isForeground = !options.background || (slot?.dial?.foreground === true)
+      if (this.isHostUiPinnedOnGateway(gatewayBaseUrl, targetDeviceId)) {
+        if (!isForeground) {
+          throw new ClientModeError(
+            'PARALLEL_CONNECTIONS_UNSUPPORTED',
+            'The connected Server does not support concurrent multi-Host connections while Remote UI is active. Switch Remote UI to Local mode or upgrade the Server.',
+            false,
+          )
+        }
+        // Foreground UI switch on a legacy gateway: close the previous UI Host
+        // if it has no active background tool leases before opening the next socket.
+        await this.closeIdleHostsOnGateway(gatewayBaseUrl, targetDeviceId, true)
+        signal?.throwIfAborted()
+      }
+
+      if ((gw.legacyActiveHostId !== undefined && gw.legacyActiveHostId !== targetDeviceId)
+        || this.hasOtherActiveHostOnGateway(gatewayBaseUrl, targetDeviceId)) {
+        let wake!: () => void
+        const waitPromise = new Promise<void>(resolve => {
+          wake = resolve
+          gw.legacyWaiters.add(resolve)
+        })
+        try {
+          await waitCancellable(waitPromise, signal)
+        } finally {
+          gw.legacyWaiters.delete(wake)
+        }
+        continue
+      }
+
+      await this.closeIdleHostsOnGateway(gatewayBaseUrl, targetDeviceId, false)
+      signal?.throwIfAborted()
+      if ((gw.legacyActiveHostId !== undefined && gw.legacyActiveHostId !== targetDeviceId)
+        || this.hasOtherActiveHostOnGateway(gatewayBaseUrl, targetDeviceId)) {
+        continue
+      }
+      gw.legacyActiveHostId = targetDeviceId
+      return (succeeded: boolean) => {
+        if (!succeeded && gw.legacyActiveHostId === targetDeviceId) {
+          gw.legacyActiveHostId = undefined
+        }
+        this.wakeLegacyWaiters(gw)
+      }
+    }
+  }
+}
+
+function remoteAcpCapabilities(features: RemoteHostFeatures): string[] {
+  return [
+    ...(features.acpModelLoadsSession ? ['agent.acp.antigravity.model-load.v1'] : []),
+    ...(features.acpOpencodeArchive ? ['agent.acp.opencode.archive.v1'] : []),
+    ...(features.acpHistoryPage ? ['agent.acp.history.page.v1'] : []),
+  ]
+}
+
+export { probeRemoteHostFeatures, remoteHostFeatures } from './client-capabilities.js'
+export { ClientModeError } from './client-runtime-contract.js'
+export type { HostAuthorizationControl, HostConnectionHandle, HostConnectionRpc, RemoteDeviceView, RemoteDirectoryEntry, RemoteDirectoryListing, RemoteHostFeatures, RemoteWorkspaceView } from './client-runtime-contract.js'
