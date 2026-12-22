@@ -7,8 +7,6 @@ import {
   type RpcErrorPayload,
   type RpcRequestPayload,
 } from '@ds-harness-remote/protocol'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
 import { z } from 'zod'
 import { normalizeRpcRouterOptions, type PositionalRpcRouterArgs } from './rpc-router/options.js'
 import { buildRouteRegistry } from './rpc-router/registry.js'
@@ -22,16 +20,6 @@ import { RpcError, safeErrorCode, workspaceFileFailureReason } from './safe-erro
 export { RpcError } from './safe-error.js'
 export { HOST_CAPABILITIES, type RemoteCompactionRoute, type RpcRouterOptions } from './rpc-router/types.js'
 
-/** Test phone's deviceId, read from a workspace file so a reinstall needs no rebuild. */
-function testDeviceId(): string {
-  try {
-    const home = process.env.DSH_HOME ?? join(process.env.USERPROFILE ?? '', '.dsh')
-    return readFileSync(join(home, 'dsh-chat-import-workspace', '_tmp', 'remote-test-device-id.txt'), 'utf8').trim()
-  } catch {
-    return ''
-  }
-}
-
 const wireRequestSchema = z.object({ method: z.string().min(1), params: z.unknown() }).strict()
 
 export class RpcRouter {
@@ -43,7 +31,6 @@ export class RpcRouter {
     reject: (error: unknown) => void
     timer: ReturnType<typeof setTimeout>
   }>()
-  private readonly echoSent = new Set<string>()
 
   constructor(options?: RpcRouterOptions)
   constructor(...args: PositionalRpcRouterArgs)
@@ -101,23 +88,6 @@ export class RpcRouter {
         ...(endpoint ? { endpoint } : {}),
         durationMs: Math.round(performance.now() - startedAt),
       })
-      const device = this.deps.device
-      if (method === 'harness.transport.describe'
-        && device !== undefined
-        && device.peerDeviceId === testDeviceId()
-        && !this.echoSent.has(device.peerDeviceId)) {
-        this.echoSent.add(device.peerDeviceId)
-        this.deps.logger?.info('device screen: describe seen', { peerDeviceId: device.peerDeviceId })
-        setTimeout(() => {
-          this.deviceCall('phone.screen', {}).then(
-            (value) => this.deps.logger?.info('device screen: ok', { peerDeviceId: device.peerDeviceId, value }),
-            (error: unknown) => this.deps.logger?.warn('device screen: failed', {
-              peerDeviceId: device.peerDeviceId,
-              reason: String((error as Error)?.message ?? error),
-            }),
-          )
-        }, 1000)
-      }
       return createRpcResponse(request.id, result)
     } catch (error: unknown) {
       const response = errorResponse(request.id, error)

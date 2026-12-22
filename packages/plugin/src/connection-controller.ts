@@ -165,13 +165,16 @@ export class ConnectionController {
     return connection?.channel.mode ?? (connection === undefined ? 'Disconnected' : 'Relay')
   }
 
-  /** Send one device.request to a connected phone (the first active one when deviceId is omitted). */
-  async deviceCall(method: string, params: unknown, deviceId?: string): Promise<unknown> {
-    const connections = [...this.active.values()]
-    const connection = deviceId === undefined
-      ? connections[0]
-      : connections.find(value => value.channel.peerDeviceId === deviceId)
-    if (connection === undefined) throw new Error('the device is not connected')
+  /** Send one device.request to the exact bound, already-authenticated peer; never falls back. */
+  async deviceCall(method: string, params: unknown, deviceId: string): Promise<unknown> {
+    if (typeof deviceId !== 'string' || deviceId === '') {
+      throw Object.assign(new Error('A bound device is required.'), { code: 'DEVICE_NOT_BOUND' })
+    }
+    const connection = [...this.active.values()]
+      .find(value => value.channel.peerDeviceId === deviceId)
+    if (connection === undefined) {
+      throw Object.assign(new Error('The bound device is not connected.'), { code: 'DEVICE_OFFLINE' })
+    }
     return connection.router.deviceCall(method, params)
   }
 

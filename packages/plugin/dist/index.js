@@ -129532,11 +129532,15 @@ var ConnectionController = class {
     const connection = this.active.values().next().value;
     return connection?.channel.mode ?? (connection === void 0 ? "Disconnected" : "Relay");
   }
-  /** Send one device.request to a connected phone (the first active one when deviceId is omitted). */
+  /** Send one device.request to the exact bound, already-authenticated peer; never falls back. */
   async deviceCall(method, params, deviceId) {
-    const connections = [...this.active.values()];
-    const connection = deviceId === void 0 ? connections[0] : connections.find((value) => value.channel.peerDeviceId === deviceId);
-    if (connection === void 0) throw new Error("the device is not connected");
+    if (typeof deviceId !== "string" || deviceId === "") {
+      throw Object.assign(new Error("A bound device is required."), { code: "DEVICE_NOT_BOUND" });
+    }
+    const connection = [...this.active.values()].find((value) => value.channel.peerDeviceId === deviceId);
+    if (connection === void 0) {
+      throw Object.assign(new Error("The bound device is not connected."), { code: "DEVICE_OFFLINE" });
+    }
     return connection.router.deviceCall(method, params);
   }
   async send(message) {
@@ -129673,10 +129677,6 @@ function isRecord30(value) {
 function shortId2(value) {
   return value.length <= 12 ? value : `${value.slice(0, 8)}\u2026${value.slice(-4)}`;
 }
-
-// packages/plugin/src/rpc-router.ts
-import { readFileSync as readFileSync2 } from "node:fs";
-import { join as join22 } from "node:path";
 
 // packages/plugin/src/rpc-router/types.ts
 var HOST_CAPABILITIES = [
@@ -130331,21 +130331,12 @@ function buildRouteRegistry(deps) {
 }
 
 // packages/plugin/src/rpc-router.ts
-function testDeviceId() {
-  try {
-    const home = process.env.DSH_HOME ?? join22(process.env.USERPROFILE ?? "", ".dsh");
-    return readFileSync2(join22(home, "dsh-chat-import-workspace", "_tmp", "remote-test-device-id.txt"), "utf8").trim();
-  } catch {
-    return "";
-  }
-}
 var wireRequestSchema = external_exports.object({ method: external_exports.string().min(1), params: external_exports.unknown() }).strict();
 var RpcRouter = class {
   active = 0;
   deps;
   routes;
   devicePending = /* @__PURE__ */ new Map();
-  echoSent = /* @__PURE__ */ new Set();
   constructor(first2, ...rest) {
     this.deps = normalizeRpcRouterOptions(first2, ...rest);
     this.routes = buildRouteRegistry(this.deps);
@@ -130393,20 +130384,6 @@ var RpcRouter = class {
         ...endpoint ? { endpoint } : {},
         durationMs: Math.round(performance.now() - startedAt)
       });
-      const device = this.deps.device;
-      if (method === "harness.transport.describe" && device !== void 0 && device.peerDeviceId === testDeviceId() && !this.echoSent.has(device.peerDeviceId)) {
-        this.echoSent.add(device.peerDeviceId);
-        this.deps.logger?.info("device screen: describe seen", { peerDeviceId: device.peerDeviceId });
-        setTimeout(() => {
-          this.deviceCall("phone.screen", {}).then(
-            (value) => this.deps.logger?.info("device screen: ok", { peerDeviceId: device.peerDeviceId, value }),
-            (error62) => this.deps.logger?.warn("device screen: failed", {
-              peerDeviceId: device.peerDeviceId,
-              reason: String(error62?.message ?? error62)
-            })
-          );
-        }, 1e3);
-      }
       return createRpcResponse(request2.id, result);
     } catch (error62) {
       const response = errorResponse2(request2.id, error62);
@@ -132346,12 +132323,12 @@ function closeCode(code) {
 import { randomUUID as randomUUID25 } from "node:crypto";
 import { homedir as homedir10 } from "node:os";
 import { lstat as lstat8, realpath as realpath12, stat as stat15 } from "node:fs/promises";
-import { dirname as dirname12, isAbsolute as isAbsolute15, join as join24, parse as parse6, relative as relative7, resolve as resolve12, sep as sep5 } from "node:path";
+import { dirname as dirname12, isAbsolute as isAbsolute15, join as join23, parse as parse6, relative as relative7, resolve as resolve12, sep as sep5 } from "node:path";
 
 // packages/plugin/src/remote-directory-browser.ts
 import { mkdir as mkdir8, realpath as realpath11, readdir as readdir7, stat as stat14 } from "node:fs/promises";
 import { homedir as homedir9, platform as platform2 } from "node:os";
-import { basename as basename10, dirname as dirname11, isAbsolute as isAbsolute14, join as join23, parse as parse5, resolve as resolve11 } from "node:path";
+import { basename as basename10, dirname as dirname11, isAbsolute as isAbsolute14, join as join22, parse as parse5, resolve as resolve11 } from "node:path";
 var MAX_ENTRIES = 500;
 async function ensureHostWorkspaceDirectory(path) {
   const validPath = await assertAllowedWorkspacePath(path);
@@ -132362,7 +132339,7 @@ async function createHostChildDirectory(parent, name2) {
     throw new RpcError("INVALID_MESSAGE", "Invalid parent path or folder name.");
   }
   try {
-    const target3 = join23(await realpath11(parent), name2);
+    const target3 = join22(await realpath11(parent), name2);
     await mkdir8(target3);
     return target3;
   } catch (error62) {
@@ -134321,7 +134298,7 @@ var HarnessRemoteBridge = class {
       const parts = rel.split(sep5).filter((p) => p.length > 0 && p !== ".");
       let currentPath = root2;
       for (let i = 0; i < parts.length - 1; i++) {
-        currentPath = join24(currentPath, parts[i]);
+        currentPath = join23(currentPath, parts[i]);
         if (isPathOutside3(relative7(root2, currentPath))) {
           throw workspaceFileFailure("WORKSPACE_PATH_DENIED", "The requested workspace path is outside the workspace.", "outside-root");
         }
@@ -135514,7 +135491,7 @@ var HostPluginRuntime = class {
   localAcpPeer;
   localAcpPublish = async () => void 0;
   warnedMissingHostApi = false;
-  /** Forward a device.request to the connected phone (the first active peer when deviceId is omitted). */
+  /** Forward a device.request to the exact bound, authenticated phone; never picks another peer. */
   callDevice(method, params, deviceId) {
     return this.connections.deviceCall(method, params, deviceId);
   }
@@ -136849,7 +136826,7 @@ function createStandInOwnerPeer(ctx, interactions) {
 // packages/plugin/src/cli.ts
 import { stat as stat16 } from "node:fs/promises";
 import { hostname as hostname5 } from "node:os";
-import { join as join25 } from "node:path";
+import { join as join24 } from "node:path";
 var QR_POLL_INTERVAL_MS = 2e3;
 var TERMINAL_QR_MARGIN = 4;
 async function runCli(args = process.argv.slice(2), dependencies = {}) {
@@ -136942,7 +136919,7 @@ async function status(args, runtime) {
     `Server: ${serverUrl}`,
     "Host control: enabled"
   ];
-  if (!await exists3(join25(directory, "device.json"))) {
+  if (!await exists3(join24(directory, "device.json"))) {
     lines.push("Device: not initialized", "Authorization: logged out", "Credential: unavailable");
     write2(runtime.stdout, `${lines.join("\n")}
 
@@ -137002,9 +136979,9 @@ async function logout(args, runtime) {
   }
   const directory = serverStorageDirectory(root2, serverUrl, "host");
   const [hasDevice, hasKey, hasCredentials] = await Promise.all([
-    exists3(join25(directory, "device.json")),
-    exists3(join25(directory, "device.key")),
-    exists3(join25(directory, "server-credentials.json"))
+    exists3(join24(directory, "device.json")),
+    exists3(join24(directory, "device.key")),
+    exists3(join24(directory, "server-credentials.json"))
   ]);
   if (!hasDevice && !hasKey && !hasCredentials) {
     const store = new ServerCredentialStore(directory);

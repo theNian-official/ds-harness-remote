@@ -369,8 +369,8 @@ export class HostPluginRuntime {
     }
   }
 
-  /** Forward a device.request to the connected phone (the first active peer when deviceId is omitted). */
-  callDevice(method: string, params: unknown, deviceId?: string): Promise<unknown> {
+  /** Forward a device.request to the exact bound, authenticated phone; never picks another peer. */
+  callDevice(method: string, params: unknown, deviceId: string): Promise<unknown> {
     return this.connections.deviceCall(method, params, deviceId)
   }
 
